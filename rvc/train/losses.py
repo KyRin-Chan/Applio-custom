@@ -1,53 +1,74 @@
 import torch
 
 
-def feature_loss(fmap_r, fmap_g):
+def feature_loss(fmap_r, fmap_g, weights=None):
     """
     Compute the feature loss between reference and generated feature maps.
 
     Args:
         fmap_r (list of torch.Tensor): List of reference feature maps.
         fmap_g (list of torch.Tensor): List of generated feature maps.
+        weights (sequence of float, optional): Per-discriminator loss weights.
     """
-    return 2 * sum(
-        torch.mean(torch.abs(rl.float() - gl.float()))
-        for dr, dg in zip(fmap_r, fmap_g)
-        for rl, gl in zip(dr, dg)
-    )
+    if weights is None:
+        return 2 * sum(
+            torch.mean(torch.abs(rl.float() - gl.float()))
+            for dr, dg in zip(fmap_r, fmap_g)
+            for rl, gl in zip(dr, dg)
+        )
+    total = 0
+    for w, dr, dg in zip(weights, fmap_r, fmap_g):
+        w_val = float(w)
+        if w_val == 0.0:
+            continue
+        disc_fm = sum(
+            torch.mean(torch.abs(rl.float() - gl.float()))
+            for rl, gl in zip(dr, dg)
+        )
+        total = total + w_val * disc_fm
+    return 2 * total
 
 
-def discriminator_loss(disc_real_outputs, disc_generated_outputs):
+def discriminator_loss(disc_real_outputs, disc_generated_outputs, weights=None):
     """
     Compute the discriminator loss for real and generated outputs.
 
     Args:
         disc_real_outputs (list of torch.Tensor): List of discriminator outputs for real samples.
         disc_generated_outputs (list of torch.Tensor): List of discriminator outputs for generated samples.
+        weights (sequence of float, optional): Per-discriminator loss weights.
     """
     loss = 0
     r_losses = []
     g_losses = []
-    for dr, dg in zip(disc_real_outputs, disc_generated_outputs):
+    for i, (dr, dg) in enumerate(zip(disc_real_outputs, disc_generated_outputs)):
+        w_val = 1.0 if weights is None else float(weights[i])
+        if w_val == 0.0:
+            continue
         r_loss = torch.mean((1 - dr.float()) ** 2)
         g_loss = torch.mean(dg.float() ** 2)
 
-        loss += r_loss + g_loss
+        loss += w_val * (r_loss + g_loss)
 
     return loss, r_losses, g_losses
 
 
-def generator_loss(disc_outputs):
+def generator_loss(disc_outputs, weights=None):
     """
     Compute the generator loss based on discriminator outputs.
 
     Args:
         disc_outputs (list of torch.Tensor): List of discriminator outputs for generated samples.
+        weights (sequence of float, optional): Per-discriminator loss weights.
     """
     loss = 0
     gen_losses = []
-    for dg in disc_outputs:
+    for i, dg in enumerate(disc_outputs):
+        w_val = 1.0 if weights is None else float(weights[i])
+        if w_val == 0.0:
+            continue
         l = torch.mean((1 - dg.float()) ** 2)
-        loss += l
+        loss += w_val * l
 
     return loss, gen_losses
 

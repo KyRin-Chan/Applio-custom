@@ -38,7 +38,12 @@ class MultiPeriodDiscriminator(torch.nn.Module):
         elif version == "v3":
             periods = [2, 3, 5, 7, 11]
             resolutions = [[1024, 120, 600], [2048, 240, 1200], [512, 50, 240]]
+        elif version == "v2_mrd":
+            periods = [2, 3, 5, 7, 11, 17, 23, 37]
+            resolutions = [[1024, 120, 600], [2048, 240, 1200], [512, 50, 240]]
 
+        self.num_base_discriminators = 1 + len(periods)
+        self.num_mrd_discriminators = len(resolutions)
         self.checkpointing = checkpointing
         self.discriminators = torch.nn.ModuleList(
             [DiscriminatorS(use_spectral_norm=use_spectral_norm)]
@@ -242,8 +247,9 @@ class DiscriminatorR(torch.nn.Module):
     def spectrogram(self, x):
         n_fft, hop_length, win_length = self.resolution
         pad = int((n_fft - hop_length) / 2)
+        orig_dtype = x.dtype
         x = F.pad(
-            x,
+            x.float(),
             (pad, pad),
             mode="reflect",
         ).squeeze(1)
@@ -252,11 +258,11 @@ class DiscriminatorR(torch.nn.Module):
             n_fft=n_fft,
             hop_length=hop_length,
             win_length=win_length,
-            window=torch.ones(win_length, device=x.device),
+            window=torch.ones(win_length, device=x.device, dtype=torch.float32),
             center=False,
             return_complex=True,
         )
 
         mag = torch.norm(torch.view_as_real(x), p=2, dim=-1)  # [B, F, TT]
 
-        return mag
+        return mag.to(orig_dtype)

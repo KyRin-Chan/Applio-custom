@@ -957,6 +957,24 @@ def train_tab():
                             minimum=0.0,
                             interactive=True,
                         )
+                        use_mrd_hybrid = gr.Checkbox(
+                            label=i18n("Hybrid MRD Spectral Discriminator"),
+                            info=i18n(
+                                "Attach 3 multi-resolution STFT discriminators (MRD) onto v2 MPD during training; compatible with v2/KLM pretrains and keeps exported G weights unchanged."
+                            ),
+                            value=False,
+                            interactive=True,
+                        )
+                        mrd_warmup_epochs = gr.Number(
+                            label=i18n("Hybrid MRD Warmup Epochs"),
+                            info=i18n(
+                                "Epochs to ramp up hybrid MRD generator loss weight from 0 to 1."
+                            ),
+                            value=2,
+                            precision=0,
+                            minimum=0,
+                            interactive=True,
+                        )
 
         def enforce_terms(state, terms_accepted, *args):
             reset_buttons = (gr.update(visible=True), gr.update(visible=False))
@@ -1231,6 +1249,8 @@ def train_tab():
                     optimizer,
                     grad_clip_g,
                     grad_clip_d,
+                    use_mrd_hybrid,
+                    mrd_warmup_epochs,
                 ],
                 outputs=[train_output_info, train_button, stop_train_button],
                 **queue_options,

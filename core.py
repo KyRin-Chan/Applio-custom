@@ -524,6 +524,8 @@ def run_train_script(
     optimizer: str = "AdamW",
     grad_clip_g: float = 0.0,
     grad_clip_d: float = 0.0,
+    use_mrd_hybrid: bool = False,
+    mrd_warmup_epochs: int = 2,
 ):
     if pretrained:
         if not custom_pretrained:
@@ -589,6 +591,10 @@ def run_train_script(
                 grad_clip_g,
                 "--grad-clip-d",
                 grad_clip_d,
+                "--use-mrd-hybrid",
+                use_mrd_hybrid,
+                "--mrd-warmup-epochs",
+                int(mrd_warmup_epochs),
             ],
         ),
     ]
@@ -1249,6 +1255,17 @@ def extract(**kwargs):
     default=0.0,
     help="Max gradient norm clipping threshold for Discriminator (0 disables clipping).",
 )
+@click.option(
+    "--use-mrd-hybrid/--no-mrd-hybrid",
+    default=False,
+    help="Attach 3 MRD spectral heads onto v2 MPD during training (keeps legacy RefineGAN inference compatibility).",
+)
+@click.option(
+    "--mrd-warmup-epochs",
+    type=int,
+    default=2,
+    help="Epochs to ramp up hybrid MRD generator loss weight from 0 to 1.",
+)
 def train(**kwargs):
     """Train an RVC model."""
     result = run_train_script(
@@ -1280,6 +1297,8 @@ def train(**kwargs):
         optimizer=kwargs["optimizer"],
         grad_clip_g=kwargs["grad_clip_g"],
         grad_clip_d=kwargs["grad_clip_d"],
+        use_mrd_hybrid=kwargs["use_mrd_hybrid"],
+        mrd_warmup_epochs=kwargs["mrd_warmup_epochs"],
     )
     click.echo(result)
 

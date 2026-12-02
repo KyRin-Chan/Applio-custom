@@ -221,10 +221,14 @@ class LegacySineGenerator(nn.Module):
         return uv
 
     def _f02sine(self, f0_values):
-        rad_values = (f0_values / self.sampling_rate) % 1
+        f0_values_fp32 = f0_values.float()
+        rad_values = (f0_values_fp32 / self.sampling_rate) % 1
 
         rand_ini = torch.rand(
-            f0_values.shape[0], f0_values.shape[2], device=f0_values.device
+            f0_values_fp32.shape[0],
+            f0_values_fp32.shape[2],
+            dtype=torch.float32,
+            device=f0_values_fp32.device,
         )
         rand_ini[:, 0] = 0
         rad_values[:, 0, :] = rad_values[:, 0, :] + rand_ini
@@ -239,19 +243,26 @@ class LegacySineGenerator(nn.Module):
 
     def forward(self, f0):
         with torch.no_grad():
-            f0_buf = torch.zeros(f0.shape[0], f0.shape[1], self.dim, device=f0.device)
-            f0_buf[:, :, 0] = f0[:, :, 0]
+            f0_fp32 = f0.float()
+            f0_buf = torch.zeros(
+                f0_fp32.shape[0],
+                f0_fp32.shape[1],
+                self.dim,
+                dtype=torch.float32,
+                device=f0_fp32.device,
+            )
+            f0_buf[:, :, 0] = f0_fp32[:, :, 0]
             for idx in np.arange(self.harmonic_num):
                 f0_buf[:, :, idx + 1] = f0_buf[:, :, 0] * (idx + 2)
 
             sine_waves = self._f02sine(f0_buf) * self.sine_amp
-            uv = self._f02uv(f0)
+            uv = self._f02uv(f0_fp32)
             noise_amp = uv * self.noise_std + (1 - uv) * self.sine_amp / 3
             noise = noise_amp * torch.randn_like(sine_waves)
             sine_waves = sine_waves * uv + noise
+            sine_waves = sine_waves - sine_waves.mean(dim=1, keepdim=True)
 
-        sine_waves = sine_waves - sine_waves.mean(dim=1, keepdim=True)
-        return self.merge(sine_waves)
+        return self.merge(sine_waves.to(f0.dtype))
 
 
 class RefineGANLegacyGenerator(nn.Module):

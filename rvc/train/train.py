@@ -101,6 +101,8 @@ def _parse_extra_train_args(argv):
     parser.add_argument("--grad-clip", type=float, default=0.0)
     parser.add_argument("--grad-clip-g", type=float, default=0.0)
     parser.add_argument("--grad-clip-d", type=float, default=0.0)
+    parser.add_argument("--use-mrd-hybrid", type=_strtobool, default=False)
+    parser.add_argument("--mrd-warmup-epochs", type=int, default=2)
     args, unknown = parser.parse_known_args(argv)
     if unknown:
         print(f"Warning: Ignoring unrecognized training args: {unknown}")
@@ -126,6 +128,8 @@ grad_clip_g = (
 grad_clip_d = (
     extra_args.grad_clip_d if extra_args.grad_clip_d > 0 else extra_args.grad_clip
 )
+use_mrd_hybrid = extra_args.use_mrd_hybrid
+mrd_warmup_epochs = max(0, extra_args.mrd_warmup_epochs)
 disc_version = "v2"
 
 if vocoder == "RefineGAN":
@@ -137,9 +141,11 @@ elif vocoder == "RefineGAN (Legacy)":
 
 
 def detect_disc_version(state_dict: dict, default: str) -> str:
-    """Detect MultiPeriodDiscriminator version (v1/v2/v3) from a checkpoint state_dict."""
+    """Detect MultiPeriodDiscriminator version (v1/v2/v3/v2_mrd) from a checkpoint state_dict."""
     if not isinstance(state_dict, dict) or not state_dict:
         return default
+    if any(key.startswith("discriminators.9.") for key in state_dict):
+        return "v2_mrd"
     if not any(key.startswith("discriminators.7.") for key in state_dict):
         return "v1"
     for key in (
@@ -575,6 +581,13 @@ def run(
             if rank == 0:
                 print(f"Warning: Could not inspect D checkpoint for discriminator version: {e}")
 
+    if use_mrd_hybrid and effective_disc_version == "v2":
+        effective_disc_version = "v2_mrd"
+        if rank == 0:
+            print(
+                f"Enabling Hybrid Discriminator (v2 MPD + 3 MRD heads, warmup={mrd_warmup_epochs} epochs)."
+            )
+
     # Initialize models and optimizers
     from rvc.lib.algorithm.discriminators import MultiPeriodDiscriminator
     from rvc.lib.algorithm.synthesizers import Synthesizer
@@ -691,10 +704,31 @@ def run(
                 ckpt = torch.load(pretrainD, map_location="cpu", weights_only=True)[
                     "model"
                 ]
-                if hasattr(net_d, "module"):
-                    net_d.module.load_state_dict(ckpt)
+                d_module = net_d.module if hasattr(net_d, "module") else net_d
+                if effective_disc_version == "v2_mrd" and not any(
+                    k.startswith("discriminators.9.") for k in ckpt
+                ):
+                    incompatible = d_module.load_state_dict(ckpt, strict=False)
+                    allowed_missing = (
+                        "discriminators.9.",
+                        "discriminators.10.",
+                        "discriminators.11.",
+                    )
+                    bad_missing = [
+                        k
+                        for k in incompatible.missing_keys
+                        if not k.startswith(allowed_missing)
+                    ]
+                    if incompatible.unexpected_keys or bad_missing:
+                        raise RuntimeError(
+                            f"Incompatible v2 pretrainD for v2_mrd: unexpected={incompatible.unexpected_keys}, missing={bad_missing}"
+                        )
+                    if rank == 0:
+                        print(
+                            "Loaded v2 pretrained (D) into Hybrid v2+MRD discriminator (MRD heads 9-11 initialized fresh)."
+                        )
                 else:
-                    net_d.load_state_dict(ckpt)
+                    d_module.load_state_dict(ckpt)
                 del ckpt
             except Exception as e:
                 print(
@@ -788,6 +822,7 @@ def run(
                 ema_g=ema_g,
                 async_io=async_io,
                 vocoder_name=effective_vocoder,
+                disc_version_name=effective_disc_version,
             )
 
             scheduler_g.step()
@@ -818,6 +853,7 @@ def train_and_evaluate(
     ema_g=None,
     async_io=None,
     vocoder_name=vocoder,
+    disc_version_name=disc_version,
 ):
     """
     Trains and evaluates the model for one epoch.
@@ -848,6 +884,20 @@ def train_and_evaluate(
 
     net_g.train()
     net_d.train()
+
+    if disc_version_name == "v2_mrd":
+        mrd_scale = (
+            1.0
+            if mrd_warmup_epochs <= 0
+            else min(1.0, max(0.0, (epoch - 1) / float(mrd_warmup_epochs)))
+        )
+        g_disc_weights = [1.0] * 9 + [mrd_scale] * 3
+        if rank == 0 and mrd_scale < 1.0:
+            print(
+                f"Hybrid MRD warmup: epoch={epoch}, mrd_g_weight={mrd_scale:.2f}"
+            )
+    else:
+        g_disc_weights = None
 
     use_amp = device.type == "cuda" and (
         train_dtype == torch.bfloat16 or train_dtype == torch.float16
@@ -979,8 +1029,8 @@ def train_and_evaluate(
                 )
                 loss_mel = fn_mel_loss(wave_mel, y_hat_mel) * config.train.c_mel
             loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask) * config.train.c_kl
-            loss_fm = feature_loss(fmap_r, fmap_g)
-            loss_gen, _ = generator_loss(y_d_hat_g)
+            loss_fm = feature_loss(fmap_r, fmap_g, weights=g_disc_weights)
+            loss_gen, _ = generator_loss(y_d_hat_g, weights=g_disc_weights)
             loss_gen_all = loss_gen + loss_fm + loss_mel + loss_kl
 
             if rank == 0:
