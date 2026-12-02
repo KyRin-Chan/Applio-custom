@@ -31,6 +31,7 @@ from tqdm import tqdm
 now_dir = os.getcwd()
 sys.path.append(os.path.join(now_dir))
 
+from rvc.lib.algorithm.generators.refinegan_legacy import is_legacy_refinegan_state_dict
 from rvc.train.losses import discriminator_loss, feature_loss, generator_loss, kl_loss
 from rvc.train.mel_processing import (
     MultiScaleMelSpectrogramLoss,
@@ -130,6 +131,30 @@ disc_version = "v2"
 if vocoder == "RefineGAN":
     disc_version = "v3"
     multiscale_mel_loss = True
+elif vocoder == "RefineGAN (Legacy)":
+    disc_version = "v2"
+    multiscale_mel_loss = True
+
+
+def detect_disc_version(state_dict: dict, default: str) -> str:
+    """Detect MultiPeriodDiscriminator version (v1/v2/v3) from a checkpoint state_dict."""
+    if not isinstance(state_dict, dict) or not state_dict:
+        return default
+    if not any(key.startswith("discriminators.7.") for key in state_dict):
+        return "v1"
+    for key in (
+        "discriminators.6.conv_post.parametrizations.weight.original1",
+        "discriminators.6.conv_post.weight_v",
+        "discriminators.6.conv_post.weight",
+    ):
+        tensor = state_dict.get(key)
+        if isinstance(tensor, torch.Tensor):
+            if (tensor.ndim >= 2 and tensor.shape[1] == 32) or (
+                tensor.ndim == 4 and tensor.shape[-1] == 3
+            ):
+                return "v3"
+            return "v2"
+    return default
 
 current_dir = os.getcwd()
 
@@ -493,6 +518,63 @@ def run(
     print(f"Initializing the generator with {spk_dim} speakers.")
     config.model.spk_embed_dim = spk_dim
 
+    # Auto-detect legacy RefineGAN generator and discriminator version from resume/pretrain checkpoints
+    effective_vocoder = vocoder
+    effective_disc_version = disc_version
+
+    resume_g_path = latest_checkpoint_path(experiment_dir, "G_*.pth")
+    inspect_g_path = (
+        resume_g_path
+        if resume_g_path
+        else (
+            pretrainG
+            if pretrainG not in ("", "None") and os.path.isfile(pretrainG)
+            else None
+        )
+    )
+    if inspect_g_path and effective_vocoder == "RefineGAN":
+        try:
+            ckpt = torch.load(inspect_g_path, map_location="cpu", weights_only=True)
+            sd = ckpt.get("model", ckpt) if isinstance(ckpt, dict) else {}
+            if is_legacy_refinegan_state_dict(sd):
+                effective_vocoder = "RefineGAN (Legacy)"
+                if effective_disc_version == "v3":
+                    effective_disc_version = "v2"
+                if rank == 0:
+                    print(
+                        "Detected legacy RefineGAN checkpoint; switching vocoder to 'RefineGAN (Legacy)'."
+                    )
+            del ckpt
+        except Exception as e:
+            if rank == 0:
+                print(f"Warning: Could not inspect G checkpoint for RefineGAN version: {e}")
+
+    resume_d_path = latest_checkpoint_path(experiment_dir, "D_*.pth")
+    inspect_d_path = (
+        resume_d_path
+        if resume_d_path
+        else (
+            pretrainD
+            if pretrainD not in ("", "None") and os.path.isfile(pretrainD)
+            else None
+        )
+    )
+    if inspect_d_path:
+        try:
+            ckpt = torch.load(inspect_d_path, map_location="cpu", weights_only=True)
+            sd = ckpt.get("model", ckpt) if isinstance(ckpt, dict) else {}
+            detected_disc = detect_disc_version(sd, effective_disc_version)
+            if detected_disc != effective_disc_version:
+                if rank == 0:
+                    print(
+                        f"Detected discriminator version '{detected_disc}' from checkpoint (was '{effective_disc_version}')."
+                    )
+                effective_disc_version = detected_disc
+            del ckpt
+        except Exception as e:
+            if rank == 0:
+                print(f"Warning: Could not inspect D checkpoint for discriminator version: {e}")
+
     # Initialize models and optimizers
     from rvc.lib.algorithm.discriminators import MultiPeriodDiscriminator
     from rvc.lib.algorithm.synthesizers import Synthesizer
@@ -503,7 +585,7 @@ def run(
         **config.model,
         use_f0=True,
         sr=config.data.sample_rate,
-        vocoder=vocoder,
+        vocoder=effective_vocoder,
         checkpointing=checkpointing,
         randomized=randomized,
     )
@@ -511,7 +593,7 @@ def run(
     net_d = MultiPeriodDiscriminator(
         config.model.use_spectral_norm,
         checkpointing=checkpointing,
-        version=disc_version,
+        version=effective_disc_version,
     )
 
     if torch.cuda.is_available():
@@ -705,6 +787,7 @@ def run(
                 scaler,
                 ema_g=ema_g,
                 async_io=async_io,
+                vocoder_name=effective_vocoder,
             )
 
             scheduler_g.step()
@@ -734,6 +817,7 @@ def train_and_evaluate(
     scaler,
     ema_g=None,
     async_io=None,
+    vocoder_name=vocoder,
 ):
     """
     Trains and evaluates the model for one epoch.
@@ -1222,7 +1306,7 @@ def train_and_evaluate(
                                 epoch=save_epoch,
                                 step=save_step,
                                 hps=hps,
-                                vocoder=vocoder,
+                                vocoder=vocoder_name,
                             )
 
             if async_io is not None:

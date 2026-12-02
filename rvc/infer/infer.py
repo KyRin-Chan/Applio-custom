@@ -21,6 +21,7 @@ import rvc.lib.zluda  # sets MIOPEN_FIND_MODE on AMD; must land before the first
 from rvc.infer.pipeline import Pipeline as VC
 from rvc.lib.utils import load_audio_infer, load_embedding
 from rvc.lib.algorithm.synthesizers import Synthesizer
+from rvc.lib.algorithm.generators.refinegan_legacy import is_legacy_refinegan_state_dict
 from rvc.configs.config import inference_config
 from rvc.infer.wrapper import ONNXRVC
 
@@ -503,6 +504,10 @@ class VoiceConverter:
             self.version = self.cpt.get("version", "v1")
             self.text_enc_hidden_dim = 768 if self.version == "v2" else 256
             self.vocoder = self.cpt.get("vocoder", "HiFi-GAN")
+            if self.vocoder == "RefineGAN" and is_legacy_refinegan_state_dict(
+                self.cpt.get("weight", {})
+            ):
+                self.vocoder = "RefineGAN (Legacy)"
             self.net_g = Synthesizer(
                 *self.cpt["config"],
                 use_f0=self.use_f0,

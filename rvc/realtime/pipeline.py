@@ -21,6 +21,7 @@ from rvc.realtime.utils.fcpe import RealtimeMel, local_decoder
 from rvc.configs.config import inference_config
 from rvc.infer.pipeline import Autotune
 from rvc.lib.algorithm.synthesizers import Synthesizer
+from rvc.lib.algorithm.generators.refinegan_legacy import is_legacy_refinegan_state_dict
 from rvc.lib.predictors.f0 import FCPE, RMVPE, SWIFT
 from rvc.lib.utils import load_embedding, HubertModelWithFinalProj
 from rvc.realtime.precision import enable_experimental_tf32
@@ -104,6 +105,10 @@ class RealtimeVoiceConverter:
             self.version = self.cpt.get("version", "v1")
             self.text_enc_hidden_dim = 768 if self.version == "v2" else 256
             self.vocoder = self.cpt.get("vocoder", "HiFi-GAN")
+            if self.vocoder == "RefineGAN" and is_legacy_refinegan_state_dict(
+                self.cpt.get("weight", {})
+            ):
+                self.vocoder = "RefineGAN (Legacy)"
             self.net_g = Synthesizer(
                 *self.cpt["config"],
                 use_f0=self.use_f0,

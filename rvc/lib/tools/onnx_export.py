@@ -20,6 +20,7 @@ sys.path.append(os.getcwd())
 
 from rvc.lib.algorithm.onnx import Encoder
 from rvc.lib.algorithm.synthesizers import Synthesizer
+from rvc.lib.algorithm.generators.refinegan_legacy import is_legacy_refinegan_state_dict
 
 # Remove this to see warnings about transformers models
 warnings.filterwarnings("ignore")
@@ -145,6 +146,8 @@ def onnx_exporter(input_path, output_path, is_half=False, device="cpu"):
     f0 = cpt.get("f0", "None")
     dataset_length = cpt.get("dataset_length", "None")
     vocoder = cpt.get("vocoder", "HiFi-GAN")
+    if vocoder == "RefineGAN" and is_legacy_refinegan_state_dict(cpt.get("weight", {})):
+        vocoder = "RefineGAN (Legacy)"
     creation_date = cpt.get("creation_date", "None")
     model_hash = cpt.get("model_hash", None)
     model_author = cpt.get("author", "None")
