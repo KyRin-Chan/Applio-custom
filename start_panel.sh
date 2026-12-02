@@ -165,12 +165,15 @@ build_filtered_requirements() {
   } | grep -Ev '^[[:space:]]*(-r[[:space:]]+requirements-engine\.txt|torch==|torchaudio==|torchvision==|#|$)' > "$out_file"
 }
 
-relax_torch25_pins() {
+relax_numpy_pin() {
   local req_file="$1"
-  sed -i -E \
-    -e 's/^transformers==.*/transformers>=4.49.0,<5/' \
-    -e 's/^numpy==.*/numpy>=1.26.4,<2.3/' \
-    "$req_file"
+  sed -i -E 's/^numpy==.*/numpy>=1.26.4,<2.3/' "$req_file"
+}
+
+relax_exact_pins() {
+  local req_file="$1"
+  relax_numpy_pin "$req_file"
+  sed -i -E 's/^([A-Za-z0-9_.-]+)==[^;[:space:]]+/\1/' "$req_file"
 }
 
 detect_cuda_tag() {
@@ -275,16 +278,16 @@ if [[ "$USING_SYSTEM_TORCH" -eq 1 ]]; then
 
     build_filtered_requirements "$FILTERED_REQ"
 
-    if [[ "$SYS_PY_MM" == "3.10" || "$SYS_PY_MM" == "3.11" || "$SYS_TORCH_VER" == 2.5.* ]]; then
-      relax_torch25_pins "$FILTERED_REQ"
+    if [[ "$SYS_PY_MM" == "3.10" || "$SYS_PY_MM" == "3.11" ]]; then
+      relax_numpy_pin "$FILTERED_REQ"
     fi
 
     if ! uv pip install -r "$FILTERED_REQ" -c "$CONSTRAINTS_FILE" \
       --extra-index-url "https://download.pytorch.org/whl/${SYS_CUDA_TAG}" \
       --index-strategy unsafe-best-match \
       --python "$VENV_PY"; then
-      log "Strict pins conflicted with container environment; relaxing transformers and numpy pins and retrying..."
-      relax_torch25_pins "$FILTERED_REQ"
+      log "Strict pins conflicted with container environment; relaxing exact pins and retrying..."
+      relax_exact_pins "$FILTERED_REQ"
       uv pip install -r "$FILTERED_REQ" -c "$CONSTRAINTS_FILE" \
         --extra-index-url "https://download.pytorch.org/whl/${SYS_CUDA_TAG}" \
         --index-strategy unsafe-best-match \
@@ -341,8 +344,8 @@ else
         --extra-index-url "https://download.pytorch.org/whl/cu121" \
         --index-strategy unsafe-best-match \
         --python "$VENV_PY"; then
-        log "Strict pins conflicted with torch==2.5.1; relaxing transformers and numpy pins and retrying..."
-        relax_torch25_pins "$FILTERED_REQ"
+        log "Strict pins conflicted with torch==2.5.1; relaxing exact pins and retrying..."
+        relax_exact_pins "$FILTERED_REQ"
         uv pip install -r "$FILTERED_REQ" -c "$CONSTRAINTS_FILE" \
           --extra-index-url "https://download.pytorch.org/whl/cu121" \
           --index-strategy unsafe-best-match \
