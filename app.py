@@ -239,7 +239,7 @@ def launch_gradio(server_name: str, server_port: int) -> None:
         server_name=server_name,
         server_port=server_port,
         auth=_gradio_auth,
-        prevent_thread_lock=client_mode,
+        prevent_thread_lock=True,
         allowed_paths=["logs"],
         **(
             {
@@ -262,23 +262,34 @@ def launch_gradio(server_name: str, server_port: int) -> None:
     from rvc.lib.tools.launch_tensorboard import get_tb_url
     import httpx
     from fastapi import Request, Response
+    from fastapi.responses import RedirectResponse
+
+    @app.api_route(
+        "/tensorboard",
+        methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"],
+    )
+    async def tb_redirect(request: Request):
+        target = "/tensorboard/"
+        if request.url.query:
+            target = f"{target}?{request.url.query}"
+        return RedirectResponse(url=target, status_code=307)
 
     @app.api_route(
         "/tensorboard/{path:path}",
         methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"],
     )
-    @app.api_route(
-        "/tensorboard",
-        methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"],
-    )
     async def tb_proxy(request: Request, path: str = ""):
         tb_url = get_tb_url()
-        if not tb_url:
-            return Response("TensorBoard not started", status_code=503)
+        if not tb_url or tb_url.startswith("Error"):
+            return Response(
+                tb_url
+                or "TensorBoard not started. Open the TensorBoard tab and click 'Launch TensorBoard' first.",
+                status_code=503,
+            )
         url = f"{tb_url.rstrip('/')}/{path}"
         if request.url.query:
             url = f"{url}?{request.url.query}"
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(follow_redirects=False) as client:
             resp = await client.request(
                 method=request.method,
                 url=url,
@@ -293,13 +304,20 @@ def launch_gradio(server_name: str, server_port: int) -> None:
             content=resp.content,
             status_code=resp.status_code,
             media_type=resp.headers.get("content-type"),
+            headers={"location": resp.headers["location"]}
+            if "location" in resp.headers
+            else None,
         )
 
     if client_mode:
-        import time
         from rvc.realtime.client import app as fastapi_app
 
         app.mount("/api", fastapi_app)
+
+    if hasattr(Applio, "block_thread"):
+        Applio.block_thread()
+    else:
+        import time
 
         while True:
             time.sleep(5)
