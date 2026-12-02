@@ -169,7 +169,10 @@ class ParallelResBlock(nn.Module):
 
     def forward(self, x: torch.Tensor):
         x = self.input_conv(x)
-        return torch.stack([block(x) for block in self.blocks], dim=0).mean(dim=0)
+        out = self.blocks[0](x)
+        for block in self.blocks[1:]:
+            out = out + block(x)
+        return out / len(self.blocks)
 
     def remove_weight_norm(self):
         remove_weight_norm(self.input_conv)

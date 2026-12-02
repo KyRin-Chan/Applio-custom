@@ -64,10 +64,43 @@ _ARG_PARSER.add_argument(
 _ARG_PARSER.add_argument(
     "--client", action="store_true", help="Enable client mode (mounts realtime API)"
 )
+_ARG_PARSER.add_argument(
+    "--auth",
+    type=str,
+    default=os.environ.get("APPLIO_AUTH", ""),
+    help="Gradio login credentials in 'user:pass' format (comma-separated for multiple users). Can also be set via APPLIO_AUTH.",
+)
+
+
+def _parse_auth(raw: str) -> list[tuple[str, str]] | None:
+    """Parse 'user:pass' credentials (comma-separated) into Gradio auth tuples."""
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    credentials: list[tuple[str, str]] = []
+    for entry in cleaned.split(","):
+        item = entry.strip()
+        if not item:
+            continue
+        if ":" not in item:
+            raise ValueError(
+                f"Invalid auth entry {item!r}: expected 'user:pass' format."
+            )
+        user, password = item.split(":", 1)
+        user = user.strip()
+        if not user or not password:
+            raise ValueError(
+                f"Invalid auth entry {item!r}: both username and password must be non-empty."
+            )
+        credentials.append((user, password))
+    return credentials or None
+
+
 _args, _ = _ARG_PARSER.parse_known_args()
 client_mode = _args.client
 _has_share = _args.share
 _has_open = _args.open
+_gradio_auth = _parse_auth(_args.auth)
 
 # Set up logging
 logging.getLogger("uvicorn").setLevel(logging.WARNING)
@@ -205,6 +238,7 @@ def launch_gradio(server_name: str, server_port: int) -> None:
         inbrowser=_has_open,
         server_name=server_name,
         server_port=server_port,
+        auth=_gradio_auth,
         prevent_thread_lock=client_mode,
         allowed_paths=["logs"],
         **(

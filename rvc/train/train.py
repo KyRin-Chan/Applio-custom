@@ -638,19 +638,20 @@ def run(
         os.path.join(get_logs_dir(), "reference", embedder_name, "feats.npy")
     ):
         print("Using", embedder_name, "reference set for validation")
+        max_ref_frames = 1000
         phone = np.load(
             os.path.join(get_logs_dir(), "reference", embedder_name, "feats.npy")
         )
         # expanding x2 to match pitch size
-        phone = np.repeat(phone, 2, axis=0)
+        phone = np.repeat(phone, 2, axis=0)[:max_ref_frames]
         phone_lengths = torch.LongTensor([phone.shape[0]]).to(device)
         phone = torch.FloatTensor(phone).unsqueeze(0).to(device)
         pitch = np.load(os.path.join(get_logs_dir(), "reference", "pitch_coarse.npy"))
         # removed last frame to match features
-        pitch = torch.LongTensor(pitch[:-1]).unsqueeze(0).to(device)
+        pitch = torch.LongTensor(pitch[:-1][: phone.shape[1]]).unsqueeze(0).to(device)
         pitchf = np.load(os.path.join(get_logs_dir(), "reference", "pitch_fine.npy"))
         # removed last frame to match features
-        pitchf = torch.FloatTensor(pitchf[:-1]).unsqueeze(0).to(device)
+        pitchf = torch.FloatTensor(pitchf[:-1][: phone.shape[1]]).unsqueeze(0).to(device)
         sid = torch.LongTensor([0]).to(device)
         reference = (
             phone,
@@ -1027,22 +1028,34 @@ def train_and_evaluate(
         }
 
         if epoch % save_every_epoch == 0:
-            with torch.amp.autocast(
-                device_type="cuda", enabled=use_amp, dtype=train_dtype
-            ):
-                with torch.no_grad():
-                    if ema_g is not None:
-                        with ema_g.average_parameters(net_g):
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+            was_training = net_g.training
+            net_g.eval()
+            try:
+                with torch.amp.autocast(
+                    device_type="cuda", enabled=use_amp, dtype=train_dtype
+                ):
+                    with torch.no_grad():
+                        if ema_g is not None:
+                            with ema_g.average_parameters(net_g):
+                                if hasattr(net_g, "module"):
+                                    o, *_ = net_g.module.infer(*reference)
+                                else:
+                                    o, *_ = net_g.infer(*reference)
+                        else:
                             if hasattr(net_g, "module"):
                                 o, *_ = net_g.module.infer(*reference)
                             else:
                                 o, *_ = net_g.infer(*reference)
-                    else:
-                        if hasattr(net_g, "module"):
-                            o, *_ = net_g.module.infer(*reference)
-                        else:
-                            o, *_ = net_g.infer(*reference)
-            audio_dict = {f"gen/audio_{global_step:07d}": o[0, :, :]}
+                audio_out = o[0, :, :].detach().cpu()
+                del o
+            finally:
+                if was_training:
+                    net_g.train()
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
+            audio_dict = {f"gen/audio_{global_step:07d}": audio_out}
             summarize(
                 writer=writer,
                 global_step=global_step,

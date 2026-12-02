@@ -373,6 +373,15 @@ def _run_training_step(queue_state, stage, operation, args):
     return result
 
 
+def get_default_cpu_cores(total_cores=None):
+    """Return all threads when below 8, otherwise 20% clamped to [1, max_cores]."""
+    total = cpu_count() if total_cores is None else total_cores
+    max_cores = max(1, min(total, 32))
+    if total < 8:
+        return max(1, total)
+    return min(max_cores, max(1, round(total * 0.2)))
+
+
 # Train Tab
 def train_tab():
     # Each session keeps its failure state; all sessions share one FIFO resource
@@ -453,8 +462,8 @@ def train_tab():
                 with gr.Column():
                     cpu_cores = gr.Slider(
                         1,
-                        min(cpu_count(), 32),  # max 32 parallel processes
-                        min(cpu_count(), 32),
+                        max(1, min(cpu_count(), 32)),  # max 32 parallel processes
+                        get_default_cpu_cores(),
                         step=1,
                         label=i18n("CPU Cores"),
                         info=i18n(

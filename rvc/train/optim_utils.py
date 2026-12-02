@@ -199,16 +199,23 @@ class ModelEMA:
         d = min(self.decay, (1.0 + self.updates) / (10.0 + self.updates))
         raw_model = _unwrap_model(model)
         with torch.no_grad():
-            for k, v in raw_model.state_dict().items():
+            for k, v in raw_model.named_parameters():
                 src = v.detach()
                 if k not in self.shadow:
+                    self._param_keys.add(k)
                     self.shadow[k] = (
                         src.float().clone()
-                        if k in self._param_keys and torch.is_floating_point(src)
+                        if torch.is_floating_point(src)
                         else src.clone()
                     )
-                elif k in self._param_keys and torch.is_floating_point(self.shadow[k]):
+                elif torch.is_floating_point(self.shadow[k]):
                     self.shadow[k].mul_(d).add_(src.float(), alpha=1.0 - d)
+                else:
+                    self.shadow[k].copy_(src)
+            for k, v in raw_model.named_buffers():
+                src = v.detach()
+                if k not in self.shadow:
+                    self.shadow[k] = src.clone()
                 else:
                     self.shadow[k].copy_(src)
 
@@ -243,15 +250,23 @@ class ModelEMA:
     def average_parameters(self, model):
         """Temporarily swap model parameters with EMA shadow weights for evaluation."""
         raw_model = _unwrap_model(model)
-        backup = {k: v.detach().clone() for k, v in raw_model.state_dict().items()}
-        ema_state = {
-            k: self.shadow[k].to(device=v.device, dtype=v.dtype)
-            if k in self.shadow
-            else v
-            for k, v in backup.items()
-        }
-        raw_model.load_state_dict(ema_state, strict=True)
+        backup = {}
+        with torch.no_grad():
+            for k, v in raw_model.named_parameters():
+                backup[k] = v.detach().cpu().clone()
+                if k in self.shadow:
+                    v.copy_(self.shadow[k].to(device=v.device, dtype=v.dtype))
+            for k, v in raw_model.named_buffers():
+                backup[k] = v.detach().cpu().clone()
+                if k in self.shadow:
+                    v.copy_(self.shadow[k].to(device=v.device, dtype=v.dtype))
         try:
             yield
         finally:
-            raw_model.load_state_dict(backup, strict=True)
+            with torch.no_grad():
+                for k, v in raw_model.named_parameters():
+                    if k in backup:
+                        v.copy_(backup[k].to(device=v.device, dtype=v.dtype))
+                for k, v in raw_model.named_buffers():
+                    if k in backup:
+                        v.copy_(backup[k].to(device=v.device, dtype=v.dtype))
