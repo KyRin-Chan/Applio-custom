@@ -184,7 +184,10 @@ def ensure_pretrained(vocoder, sample_rate):
     """Download only the default G/D pair needed for this training run."""
     rates = {"HiFi-GAN": (32000, 40000, 48000), "RefineGAN": (24000, 32000)}
     if vocoder not in rates or int(sample_rate) not in rates[vocoder]:
-        raise ValueError(f"Unsupported pretrained: {vocoder} at {sample_rate} Hz")
+        raise ValueError(
+            f"Unsupported default pretrained: {vocoder} at {sample_rate} Hz. "
+            "Please enable Custom Pretrained and provide G/D checkpoints for this configuration."
+        )
     remote = "pretrained_v2/" if vocoder == "HiFi-GAN" else "refinegan/"
     files = [f"f0{kind}{int(sample_rate) // 1000}k.pth" for kind in ("G", "D")]
     mapping = [(remote, files)]

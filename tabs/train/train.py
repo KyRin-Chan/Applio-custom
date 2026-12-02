@@ -1114,18 +1114,22 @@ def train_tab():
                         "value": "40000",
                     }, {"interactive": False, "__type__": "update", "value": "HiFi-GAN"}
 
-            def toggle_vocoder(vocoder):
+            def toggle_vocoder(vocoder, current_sr):
                 if vocoder == "HiFi-GAN":
+                    choices = ["32000", "40000", "48000"]
+                    value = current_sr if current_sr in choices else "40000"
                     return {
-                        "choices": ["32000", "40000", "48000"],
+                        "choices": choices,
                         "__type__": "update",
-                        "value": "40000",
+                        "value": value,
                     }
                 else:
+                    choices = ["24000", "32000", "40000", "48000"]
+                    value = current_sr if current_sr in choices else "32000"
                     return {
-                        "choices": ["24000", "32000"],
+                        "choices": choices,
                         "__type__": "update",
-                        "value": "32000",
+                        "value": value,
                     }
 
             architecture.change(
@@ -1135,7 +1139,7 @@ def train_tab():
             )
             vocoder.change(
                 fn=toggle_vocoder,
-                inputs=[vocoder],
+                inputs=[vocoder, sampling_rate],
                 outputs=[sampling_rate],
             )
             refresh.click(
