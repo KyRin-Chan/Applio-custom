@@ -80,12 +80,12 @@ checkpointing = _strtobool(sys.argv[14])
 def _parse_extra_train_args(argv):
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--multiscale-mel-loss", type=_strtobool, default=False)
-    parser.add_argument("--use-cosine-lr", type=_strtobool, default=False)
-    parser.add_argument("--warmup-epochs", type=int, default=0)
-    parser.add_argument("--cosine-eta-min", type=float, default=1e-6)
-    parser.add_argument("--use-ema", type=_strtobool, default=False)
-    parser.add_argument("--ema-decay", type=float, default=0.999)
-    parser.add_argument("--d-lr-coeff", type=float, default=1.0)
+    parser.add_argument("--use-cosine-lr", type=_strtobool, default=True)
+    parser.add_argument("--warmup-epochs", type=int, default=2)
+    parser.add_argument("--cosine-eta-min", type=float, default=2e-5)
+    parser.add_argument("--use-ema", type=_strtobool, default=True)
+    parser.add_argument("--ema-decay", type=float, default=0.995)
+    parser.add_argument("--d-lr-coeff", type=float, default=0.8)
     parser.add_argument("--g-lr-coeff", type=float, default=1.0)
     parser.add_argument(
         "--optimizer",
@@ -94,6 +94,8 @@ def _parse_extra_train_args(argv):
         choices=["AdamW", "RAdam", "AnyPrecisionAdamW"],
     )
     parser.add_argument("--grad-clip", type=float, default=0.0)
+    parser.add_argument("--grad-clip-g", type=float, default=0.0)
+    parser.add_argument("--grad-clip-d", type=float, default=0.0)
     args, unknown = parser.parse_known_args(argv)
     if unknown:
         print(f"Warning: Ignoring unrecognized training args: {unknown}")
@@ -113,7 +115,12 @@ cosine_eta_min = extra_args.cosine_eta_min
 use_ema = extra_args.use_ema
 ema_decay = extra_args.ema_decay
 optimizer_name = extra_args.optimizer
-grad_clip = extra_args.grad_clip
+grad_clip_g = (
+    extra_args.grad_clip_g if extra_args.grad_clip_g > 0 else extra_args.grad_clip
+)
+grad_clip_d = (
+    extra_args.grad_clip_d if extra_args.grad_clip_d > 0 else extra_args.grad_clip
+)
 disc_version = "v2"
 
 if vocoder == "RefineGAN":
@@ -175,7 +182,7 @@ if is_amd:
         pass
 else:
     torch.backends.cudnn.deterministic = False
-    torch.backends.cudnn.benchmark = os.name == "nt"
+    torch.backends.cudnn.benchmark = True
     # TF32 settings, should improve performance in some cases
     try:
         torch.set_float32_matmul_precision("high")
@@ -508,7 +515,8 @@ def run(
             f"Optimizer: {optimizer_name} (g_lr_coeff={g_lr_coeff}, d_lr_coeff={d_lr_coeff}) | "
             f"Scheduler: {'CosineAnnealingLR' if use_cosine_lr else 'ExponentialLR'} "
             f"(warmup_epochs={warmup_epochs}, eta_min={cosine_eta_min}) | "
-            f"EMA: {use_ema} (decay={ema_decay}) | grad_clip: {grad_clip}"
+            f"EMA: {use_ema} (decay={ema_decay}) | "
+            f"grad_clip_g: {grad_clip_g}, grad_clip_d: {grad_clip_d}"
         )
 
     optim_g, optim_d = build_optimizers(
@@ -614,6 +622,9 @@ def run(
         use_cosine_lr=use_cosine_lr,
         warmup_epochs=warmup_epochs,
         eta_min=cosine_eta_min,
+        base_lr_g=config.train.learning_rate * g_lr_coeff,
+        base_lr_d=config.train.learning_rate * d_lr_coeff,
+        optimizer_name=optimizer_name,
     )
 
     use_scaler = device.type == "cuda" and train_dtype == torch.float16
@@ -811,10 +822,10 @@ def train_and_evaluate(
                 if train_dtype == torch.float16:
                     scaler.scale(loss_disc).backward()
                     scaler.unscale_(optim_d)
-                    if grad_clip > 0:
+                    if grad_clip_d > 0:
                         grad_norm_d = float(
                             torch.nn.utils.clip_grad_norm_(
-                                net_d.parameters(), grad_clip
+                                net_d.parameters(), grad_clip_d
                             )
                         )
                     else:
@@ -822,10 +833,10 @@ def train_and_evaluate(
                     scaler.step(optim_d)
                 else:
                     loss_disc.backward()
-                    if grad_clip > 0:
+                    if grad_clip_d > 0:
                         grad_norm_d = float(
                             torch.nn.utils.clip_grad_norm_(
-                                net_d.parameters(), grad_clip
+                                net_d.parameters(), grad_clip_d
                             )
                         )
                     else:
@@ -881,9 +892,9 @@ def train_and_evaluate(
                 scale_before = scaler.get_scale()
                 scaler.scale(loss_gen_all).backward()
                 scaler.unscale_(optim_g)
-                if grad_clip > 0:
+                if grad_clip_g > 0:
                     grad_norm_g = float(
-                        torch.nn.utils.clip_grad_norm_(net_g.parameters(), grad_clip)
+                        torch.nn.utils.clip_grad_norm_(net_g.parameters(), grad_clip_g)
                     )
                 else:
                     grad_norm_g = commons.grad_norm(net_g.parameters())
@@ -892,9 +903,9 @@ def train_and_evaluate(
                 g_step_applied = scaler.get_scale() >= scale_before
             else:
                 loss_gen_all.backward()
-                if grad_clip > 0:
+                if grad_clip_g > 0:
                     grad_norm_g = float(
-                        torch.nn.utils.clip_grad_norm_(net_g.parameters(), grad_clip)
+                        torch.nn.utils.clip_grad_norm_(net_g.parameters(), grad_clip_g)
                     )
                 else:
                     grad_norm_g = commons.grad_norm(net_g.parameters())

@@ -855,7 +855,7 @@ def train_tab():
                         multiscale_mel_loss = gr.Checkbox(
                             label=i18n("Multi-Scale Mel Loss"),
                             info=i18n(
-                                "Enable Multi-Scale Mel Spectrogram loss for sharper transients and harmonics."
+                                "Recommended for RefineGAN; may destabilize HiFi-GAN pretrained models."
                             ),
                             value=False,
                             interactive=True,
@@ -865,15 +865,15 @@ def train_tab():
                             info=i18n(
                                 "Use Cosine Annealing LR instead of ExponentialLR."
                             ),
-                            value=False,
+                            value=True,
                             interactive=True,
                         )
                         warmup_epochs = gr.Number(
                             label=i18n("Warmup Epochs"),
                             info=i18n(
-                                "Linear warmup epochs when Cosine LR is enabled."
+                                "Linear warmup epochs when Cosine LR is enabled (0-2 recommended for pretrained fine-tuning)."
                             ),
-                            value=0,
+                            value=2,
                             precision=0,
                             minimum=0,
                             interactive=True,
@@ -883,7 +883,7 @@ def train_tab():
                             info=i18n(
                                 "Minimum learning rate floor for Cosine Annealing LR."
                             ),
-                            value=1e-6,
+                            value=2e-5,
                             minimum=0.0,
                             interactive=True,
                         )
@@ -900,13 +900,13 @@ def train_tab():
                             info=i18n(
                                 "Maintain FP32 Exponential Moving Average weights for Generator and export EMA weights."
                             ),
-                            value=False,
+                            value=True,
                             interactive=True,
                         )
                         ema_decay = gr.Slider(
                             0.9,
                             0.9999,
-                            value=0.999,
+                            value=0.995,
                             step=0.0001,
                             label=i18n("EMA Decay"),
                             interactive=True,
@@ -914,7 +914,7 @@ def train_tab():
                         d_lr_coeff = gr.Slider(
                             0.1,
                             2.0,
-                            value=1.0,
+                            value=0.8,
                             step=0.05,
                             label=i18n("Discriminator LR Coeff (TTUR)"),
                             info=i18n(
@@ -930,10 +930,19 @@ def train_tab():
                             label=i18n("Generator LR Coeff"),
                             interactive=True,
                         )
-                        grad_clip = gr.Number(
-                            label=i18n("Gradient Clip Norm"),
+                        grad_clip_g = gr.Number(
+                            label=i18n("Generator Grad Clip Norm"),
                             info=i18n(
-                                "Max gradient norm clipping threshold (0 disables clipping)."
+                                "Max gradient norm for Generator (0 disables; typical G norm is 300-1000)."
+                            ),
+                            value=0.0,
+                            minimum=0.0,
+                            interactive=True,
+                        )
+                        grad_clip_d = gr.Number(
+                            label=i18n("Discriminator Grad Clip Norm"),
+                            info=i18n(
+                                "Max gradient norm for Discriminator (0 disables; typical D norm is 20-60)."
                             ),
                             value=0.0,
                             minimum=0.0,
@@ -1207,7 +1216,8 @@ def train_tab():
                     d_lr_coeff,
                     g_lr_coeff,
                     optimizer,
-                    grad_clip,
+                    grad_clip_g,
+                    grad_clip_d,
                 ],
                 outputs=[train_output_info, train_button, stop_train_button],
                 **queue_options,

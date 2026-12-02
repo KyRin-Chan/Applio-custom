@@ -514,15 +514,16 @@ def run_train_script(
     checkpointing: bool = False,
     shutdown_check: bool = False,
     multiscale_mel_loss: bool = False,
-    use_cosine_lr: bool = False,
-    warmup_epochs: int = 0,
-    cosine_eta_min: float = 1e-6,
-    use_ema: bool = False,
-    ema_decay: float = 0.999,
-    d_lr_coeff: float = 1.0,
+    use_cosine_lr: bool = True,
+    warmup_epochs: int = 2,
+    cosine_eta_min: float = 2e-5,
+    use_ema: bool = True,
+    ema_decay: float = 0.995,
+    d_lr_coeff: float = 0.8,
     g_lr_coeff: float = 1.0,
     optimizer: str = "AdamW",
-    grad_clip: float = 0.0,
+    grad_clip_g: float = 0.0,
+    grad_clip_d: float = 0.0,
 ):
     if pretrained:
         if not custom_pretrained:
@@ -584,8 +585,10 @@ def run_train_script(
                 g_lr_coeff,
                 "--optimizer",
                 optimizer,
-                "--grad-clip",
-                grad_clip,
+                "--grad-clip-g",
+                grad_clip_g,
+                "--grad-clip-d",
+                grad_clip_d,
             ],
         ),
     ]
@@ -1189,39 +1192,37 @@ def extract(**kwargs):
     help="Enable Multi-Scale Mel Spectrogram loss.",
 )
 @click.option(
-    "--use-cosine-lr",
-    is_flag=True,
-    default=False,
+    "--use-cosine-lr/--no-cosine-lr",
+    default=True,
     help="Use Cosine Annealing LR scheduler instead of ExponentialLR.",
 )
 @click.option(
     "--warmup-epochs",
     type=int,
-    default=0,
+    default=2,
     help="Linear warmup epochs when Cosine LR is enabled.",
 )
 @click.option(
     "--cosine-eta-min",
     type=float,
-    default=1e-6,
+    default=2e-5,
     help="Minimum learning rate for Cosine Annealing LR.",
 )
 @click.option(
-    "--use-ema",
-    is_flag=True,
-    default=False,
+    "--use-ema/--no-ema",
+    default=True,
     help="Maintain Exponential Moving Average (EMA) weights for Generator.",
 )
 @click.option(
     "--ema-decay",
     type=float,
-    default=0.999,
+    default=0.995,
     help="Decay factor for Generator EMA.",
 )
 @click.option(
     "--d-lr-coeff",
     type=float,
-    default=1.0,
+    default=0.8,
     help="Discriminator learning rate multiplier (TTUR).",
 )
 @click.option(
@@ -1237,10 +1238,16 @@ def extract(**kwargs):
     help="Optimizer algorithm.",
 )
 @click.option(
-    "--grad-clip",
+    "--grad-clip-g",
     type=float,
     default=0.0,
-    help="Max gradient norm clipping threshold (0 disables clipping).",
+    help="Max gradient norm clipping threshold for Generator (0 disables clipping).",
+)
+@click.option(
+    "--grad-clip-d",
+    type=float,
+    default=0.0,
+    help="Max gradient norm clipping threshold for Discriminator (0 disables clipping).",
 )
 def train(**kwargs):
     """Train an RVC model."""
@@ -1271,7 +1278,8 @@ def train(**kwargs):
         d_lr_coeff=kwargs["d_lr_coeff"],
         g_lr_coeff=kwargs["g_lr_coeff"],
         optimizer=kwargs["optimizer"],
-        grad_clip=kwargs["grad_clip"],
+        grad_clip_g=kwargs["grad_clip_g"],
+        grad_clip_d=kwargs["grad_clip_d"],
     )
     click.echo(result)
 

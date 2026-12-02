@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+import warnings
 import torch
 
 
@@ -14,7 +15,7 @@ def build_optimizers(
     betas=(0.8, 0.99),
     eps=1e-9,
     g_lr_coeff=1.0,
-    d_lr_coeff=1.0,
+    d_lr_coeff=0.8,
     train_dtype=torch.float32,
 ):
     """Build generator and discriminator optimizers with optional TTUR scaling."""
@@ -58,25 +59,43 @@ def _build_single_scheduler(
     total_epoch,
     epoch_str,
     lr_decay,
-    use_cosine_lr=False,
+    use_cosine_lr=True,
     warmup_epochs=0,
-    eta_min=1e-6,
+    eta_min=2e-5,
+    base_lr=None,
+    optimizer_name="AdamW",
 ):
     if not use_cosine_lr:
         return torch.optim.lr_scheduler.ExponentialLR(
             optimizer, gamma=lr_decay, last_epoch=epoch_str - 2
         )
 
-    # Ensure initial_lr exists even when resuming from checkpoints saved without it.
+    # Reset initial_lr and lr to base_lr so replaying completed_epochs on resume
+    # matches continuous training instead of decaying an already-decayed LR twice.
     for group in optimizer.param_groups:
-        group.setdefault("initial_lr", group["lr"])
+        target_lr = float(base_lr) if base_lr is not None else float(group["lr"])
+        group["initial_lr"] = target_lr
+        group["lr"] = target_lr
+
+    ref_lr = (
+        float(base_lr)
+        if base_lr is not None
+        else float(optimizer.param_groups[0]["initial_lr"])
+    )
+    eta_min = min(float(eta_min), ref_lr)
 
     total_epoch = max(1, int(total_epoch))
     warmup_epochs = max(0, int(warmup_epochs))
+    if optimizer_name == "RAdam" and warmup_epochs > 0:
+        print(
+            "Warning: Skipping external LinearLR warmup because RAdam has built-in rectification warmup."
+        )
+        warmup_epochs = 0
+
     if warmup_epochs > 0 and warmup_epochs < total_epoch:
         warmup = torch.optim.lr_scheduler.LinearLR(
             optimizer,
-            start_factor=0.1,
+            start_factor=0.25,
             end_factor=1.0,
             total_iters=warmup_epochs,
         )
@@ -99,8 +118,15 @@ def _build_single_scheduler(
 
     # Advance cleanly when resuming so SequentialLR/CosineAnnealingLR matches epoch_str.
     completed_epochs = max(0, int(epoch_str) - 1)
-    for _ in range(completed_epochs):
-        scheduler.step()
+    if completed_epochs > 0:
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message="Detected call of `lr_scheduler.step\\(\\)` before `optimizer.step\\(\\)`.*",
+                category=UserWarning,
+            )
+            for _ in range(completed_epochs):
+                scheduler.step()
     return scheduler
 
 
@@ -110,9 +136,12 @@ def build_schedulers(
     total_epoch,
     epoch_str,
     lr_decay,
-    use_cosine_lr=False,
+    use_cosine_lr=True,
     warmup_epochs=0,
-    eta_min=1e-6,
+    eta_min=2e-5,
+    base_lr_g=None,
+    base_lr_d=None,
+    optimizer_name="AdamW",
 ):
     """Create LR schedulers for Generator and Discriminator."""
     scheduler_g = _build_single_scheduler(
@@ -123,6 +152,8 @@ def build_schedulers(
         use_cosine_lr=use_cosine_lr,
         warmup_epochs=warmup_epochs,
         eta_min=eta_min,
+        base_lr=base_lr_g,
+        optimizer_name=optimizer_name,
     )
     scheduler_d = _build_single_scheduler(
         optim_d,
@@ -132,6 +163,8 @@ def build_schedulers(
         use_cosine_lr=use_cosine_lr,
         warmup_epochs=warmup_epochs,
         eta_min=eta_min,
+        base_lr=base_lr_d,
+        optimizer_name=optimizer_name,
     )
     return scheduler_g, scheduler_d
 
@@ -139,18 +172,24 @@ def build_schedulers(
 class ModelEMA:
     """Exponential Moving Average of Generator parameters in FP32."""
 
-    def __init__(self, model, decay=0.999):
+    def __init__(self, model, decay=0.995):
         self.decay = float(decay)
         self.updates = 0
         self.shadow = {}
+        self._param_keys = set()
         self.reset_from_model(model)
 
     def reset_from_model(self, model):
         """Initialize or reset shadow weights from the given model."""
         self.updates = 0
         raw_model = _unwrap_model(model)
+        self._param_keys = {k for k, _ in raw_model.named_parameters()}
         self.shadow = {
-            k: v.detach().float().clone()
+            k: (
+                v.detach().float().clone()
+                if k in self._param_keys and torch.is_floating_point(v)
+                else v.detach().clone()
+            )
             for k, v in raw_model.state_dict().items()
         }
 
@@ -163,8 +202,12 @@ class ModelEMA:
             for k, v in raw_model.state_dict().items():
                 src = v.detach()
                 if k not in self.shadow:
-                    self.shadow[k] = src.float().clone()
-                elif torch.is_floating_point(self.shadow[k]):
+                    self.shadow[k] = (
+                        src.float().clone()
+                        if k in self._param_keys and torch.is_floating_point(src)
+                        else src.clone()
+                    )
+                elif k in self._param_keys and torch.is_floating_point(self.shadow[k]):
                     self.shadow[k].mul_(d).add_(src.float(), alpha=1.0 - d)
                 else:
                     self.shadow[k].copy_(src)
