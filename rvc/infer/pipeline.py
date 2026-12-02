@@ -249,6 +249,16 @@ class Pipeline:
                     hop_size=self.window,
                 )
             f0 = self.f0_models["rmvpe"].get_f0(x, filter_radius=0.03)
+        elif f0_method in ("hpa-rmvpe", "hpa-rmvpe-v4"):
+            if "hpa-rmvpe" not in self.f0_models:
+                self.f0_models["hpa-rmvpe"] = RMVPE(
+                    device=pitch_device,
+                    model_name="hpa-v4.pt",
+                    sample_rate=self.sample_rate,
+                    hop_size=self.window,
+                    hpa=True,
+                )
+            f0 = self.f0_models["hpa-rmvpe"].get_f0(x, filter_radius=0.03)
         elif f0_method == "fcpe":
             if "fcpe" not in self.f0_models:
                 self.f0_models["fcpe"] = FCPE(

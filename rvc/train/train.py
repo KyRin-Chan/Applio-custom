@@ -10,6 +10,7 @@ if sys.platform == "darwin":
     os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
 os.environ["USE_LIBUV"] = "0" if sys.platform == "win32" else "1"
+import argparse
 import datetime
 import glob
 import json
@@ -36,6 +37,7 @@ from rvc.train.mel_processing import (
     mel_spectrogram_torch,
     spec_to_mel_torch,
 )
+from rvc.train.optim_utils import ModelEMA, build_optimizers, build_schedulers
 from rvc.train.utils import (
     HParams,
     latest_checkpoint_path,
@@ -73,12 +75,45 @@ cache_data_in_gpu = _strtobool(sys.argv[11])
 cleanup = _strtobool(sys.argv[12])
 vocoder = sys.argv[13]
 checkpointing = _strtobool(sys.argv[14])
+
+
+def _parse_extra_train_args(argv):
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--multiscale-mel-loss", type=_strtobool, default=False)
+    parser.add_argument("--use-cosine-lr", type=_strtobool, default=False)
+    parser.add_argument("--warmup-epochs", type=int, default=0)
+    parser.add_argument("--cosine-eta-min", type=float, default=1e-6)
+    parser.add_argument("--use-ema", type=_strtobool, default=False)
+    parser.add_argument("--ema-decay", type=float, default=0.999)
+    parser.add_argument("--d-lr-coeff", type=float, default=1.0)
+    parser.add_argument("--g-lr-coeff", type=float, default=1.0)
+    parser.add_argument(
+        "--optimizer",
+        type=str,
+        default="AdamW",
+        choices=["AdamW", "RAdam", "AnyPrecisionAdamW"],
+    )
+    parser.add_argument("--grad-clip", type=float, default=0.0)
+    args, unknown = parser.parse_known_args(argv)
+    if unknown:
+        print(f"Warning: Ignoring unrecognized training args: {unknown}")
+    return args
+
+
+extra_args = _parse_extra_train_args(sys.argv[15:])
+
 randomized = True
-d_lr_coeff = 1.0
-g_lr_coeff = 1.0
+d_lr_coeff = extra_args.d_lr_coeff
+g_lr_coeff = extra_args.g_lr_coeff
 d_step_per_g_step = 1
-multiscale_mel_loss = False
-bf16_adamw = False
+multiscale_mel_loss = extra_args.multiscale_mel_loss
+use_cosine_lr = extra_args.use_cosine_lr
+warmup_epochs = extra_args.warmup_epochs
+cosine_eta_min = extra_args.cosine_eta_min
+use_ema = extra_args.use_ema
+ema_decay = extra_args.ema_decay
+optimizer_name = extra_args.optimizer
+grad_clip = extra_args.grad_clip
 disc_version = "v2"
 
 if vocoder == "RefineGAN":
@@ -468,26 +503,24 @@ def run(
         net_g = net_g.to(device)
         net_d = net_d.to(device)
 
-    if bf16_adamw == True and train_dtype == torch.bfloat16:
-        print("Using BFload16 AdamW optimizer")
-        from rvc.train.anyprecision_optimizer import AnyPrecisionAdamW
+    if rank == 0:
+        print(
+            f"Optimizer: {optimizer_name} (g_lr_coeff={g_lr_coeff}, d_lr_coeff={d_lr_coeff}) | "
+            f"Scheduler: {'CosineAnnealingLR' if use_cosine_lr else 'ExponentialLR'} "
+            f"(warmup_epochs={warmup_epochs}, eta_min={cosine_eta_min}) | "
+            f"EMA: {use_ema} (decay={ema_decay}) | grad_clip: {grad_clip}"
+        )
 
-        optimizer = AnyPrecisionAdamW
-    else:
-        print("Using AdamW optimizer")
-        optimizer = torch.optim.AdamW
-
-    optim_g = optimizer(
-        net_g.parameters(),
-        config.train.learning_rate * g_lr_coeff,
+    optim_g, optim_d = build_optimizers(
+        net_g,
+        net_d,
+        optimizer_name=optimizer_name,
+        learning_rate=config.train.learning_rate,
         betas=config.train.betas,
         eps=config.train.eps,
-    )
-    optim_d = optimizer(
-        net_d.parameters(),
-        config.train.learning_rate * d_lr_coeff,
-        betas=config.train.betas,
-        eps=config.train.eps,
+        g_lr_coeff=g_lr_coeff,
+        d_lr_coeff=d_lr_coeff,
+        train_dtype=train_dtype,
     )
     if multiscale_mel_loss:
         fn_mel_loss = MultiScaleMelSpectrogramLoss(sample_rate=config.data.sample_rate)
@@ -500,6 +533,8 @@ def run(
     if n_gpus > 1 and device.type == "cuda" and dist.is_initialized():
         net_g = DDP(net_g, device_ids=[device_id])
         net_d = DDP(net_d, device_ids=[device_id])
+
+    ema_g = ModelEMA(net_g, decay=ema_decay) if (use_ema and rank == 0) else None
 
     if rank == 0 and train_dtype == torch.bfloat16:
         print("Using BFloat16 for training.")
@@ -514,7 +549,7 @@ def run(
             latest_checkpoint_path(experiment_dir, "D_*.pth"), net_d, optim_d
         )
         _, _, _, epoch_str, _ = load_checkpoint(
-            latest_checkpoint_path(experiment_dir, "G_*.pth"), net_g, optim_g
+            latest_checkpoint_path(experiment_dir, "G_*.pth"), net_g, optim_g, ema=ema_g
         )
         epoch_str += 1
         global_step = (epoch_str - 1) * len(train_loader)
@@ -566,12 +601,19 @@ def run(
                 print(e)
                 sys.exit(1)
 
+        if ema_g is not None:
+            ema_g = ModelEMA(net_g, decay=ema_decay)
+
     # Initialize schedulers
-    scheduler_g = torch.optim.lr_scheduler.ExponentialLR(
-        optim_g, gamma=config.train.lr_decay, last_epoch=epoch_str - 2
-    )
-    scheduler_d = torch.optim.lr_scheduler.ExponentialLR(
-        optim_d, gamma=config.train.lr_decay, last_epoch=epoch_str - 2
+    scheduler_g, scheduler_d = build_schedulers(
+        optim_g,
+        optim_d,
+        total_epoch=total_epoch,
+        epoch_str=epoch_str,
+        lr_decay=config.train.lr_decay,
+        use_cosine_lr=use_cosine_lr,
+        warmup_epochs=warmup_epochs,
+        eta_min=cosine_eta_min,
     )
 
     use_scaler = device.type == "cuda" and train_dtype == torch.float16
@@ -635,6 +677,7 @@ def run(
             reference,
             fn_mel_loss,
             scaler,
+            ema_g=ema_g,
         )
 
         scheduler_g.step()
@@ -657,6 +700,7 @@ def train_and_evaluate(
     reference,
     fn_mel_loss,
     scaler,
+    ema_g=None,
 ):
     """
     Trains and evaluates the model for one epoch.
@@ -767,11 +811,25 @@ def train_and_evaluate(
                 if train_dtype == torch.float16:
                     scaler.scale(loss_disc).backward()
                     scaler.unscale_(optim_d)
-                    grad_norm_d = commons.grad_norm(net_d.parameters())
+                    if grad_clip > 0:
+                        grad_norm_d = float(
+                            torch.nn.utils.clip_grad_norm_(
+                                net_d.parameters(), grad_clip
+                            )
+                        )
+                    else:
+                        grad_norm_d = commons.grad_norm(net_d.parameters())
                     scaler.step(optim_d)
                 else:
                     loss_disc.backward()
-                    grad_norm_d = commons.grad_norm(net_d.parameters())
+                    if grad_clip > 0:
+                        grad_norm_d = float(
+                            torch.nn.utils.clip_grad_norm_(
+                                net_d.parameters(), grad_clip
+                            )
+                        )
+                    else:
+                        grad_norm_d = commons.grad_norm(net_d.parameters())
                     optim_d.step()
 
             net_d.requires_grad_(False)
@@ -818,16 +876,32 @@ def train_and_evaluate(
                     "epoch": epoch,
                 }
             optim_g.zero_grad()
+            g_step_applied = True
             if train_dtype == torch.float16:
+                scale_before = scaler.get_scale()
                 scaler.scale(loss_gen_all).backward()
                 scaler.unscale_(optim_g)
-                grad_norm_g = commons.grad_norm(net_g.parameters())
+                if grad_clip > 0:
+                    grad_norm_g = float(
+                        torch.nn.utils.clip_grad_norm_(net_g.parameters(), grad_clip)
+                    )
+                else:
+                    grad_norm_g = commons.grad_norm(net_g.parameters())
                 scaler.step(optim_g)
                 scaler.update()
+                g_step_applied = scaler.get_scale() >= scale_before
             else:
                 loss_gen_all.backward()
-                grad_norm_g = commons.grad_norm(net_g.parameters())
+                if grad_clip > 0:
+                    grad_norm_g = float(
+                        torch.nn.utils.clip_grad_norm_(net_g.parameters(), grad_clip)
+                    )
+                else:
+                    grad_norm_g = commons.grad_norm(net_g.parameters())
                 optim_g.step()
+
+            if ema_g is not None and g_step_applied:
+                ema_g.update(net_g)
 
             net_d.requires_grad_(True)
 
@@ -920,11 +994,13 @@ def train_and_evaluate(
         )
 
         lr = optim_g.param_groups[0]["lr"]
+        lr_d = optim_d.param_groups[0]["lr"]
 
         scalar_dict = {
             "loss/g/total": loss_gen_all,
             "loss/d/adv": loss_disc,
             "learning_rate": lr,
+            "learning_rate_d": lr_d,
             "grad/norm_d": grad_norm_d,
             "grad/norm_g": grad_norm_g,
             "loss/g/adv": loss_gen,
@@ -944,10 +1020,17 @@ def train_and_evaluate(
                 device_type="cuda", enabled=use_amp, dtype=train_dtype
             ):
                 with torch.no_grad():
-                    if hasattr(net_g, "module"):
-                        o, *_ = net_g.module.infer(*reference)
+                    if ema_g is not None:
+                        with ema_g.average_parameters(net_g):
+                            if hasattr(net_g, "module"):
+                                o, *_ = net_g.module.infer(*reference)
+                            else:
+                                o, *_ = net_g.infer(*reference)
                     else:
-                        o, *_ = net_g.infer(*reference)
+                        if hasattr(net_g, "module"):
+                            o, *_ = net_g.module.infer(*reference)
+                        else:
+                            o, *_ = net_g.infer(*reference)
             audio_dict = {f"gen/audio_{global_step:07d}": o[0, :, :]}
             summarize(
                 writer=writer,
@@ -992,6 +1075,7 @@ def train_and_evaluate(
                 epoch,
                 os.path.join(experiment_dir, "G_" + checkpoint_suffix),
                 scaler,
+                ema=ema_g,
             )
             save_checkpoint(
                 net_d,
@@ -1032,9 +1116,13 @@ def train_and_evaluate(
 
         if model_add:
             ckpt = (
-                net_g.module.state_dict()
-                if hasattr(net_g, "module")
-                else net_g.state_dict()
+                ema_g.export_state_dict(net_g)
+                if ema_g is not None
+                else (
+                    net_g.module.state_dict()
+                    if hasattr(net_g, "module")
+                    else net_g.state_dict()
+                )
             )
             for m in model_add:
                 if not os.path.exists(m):

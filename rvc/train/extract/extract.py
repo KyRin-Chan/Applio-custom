@@ -62,18 +62,21 @@ class FeatureInput:
             self.model = CREPE(
                 device=self.device, sample_rate=self.sample_rate, hop_size=self.hop_size
             )
-        elif f0_method == "rmvpe":
+        elif f0_method in ("rmvpe", "hpa-rmvpe", "hpa-rmvpe-v4"):
             # Training labels must be the TRUE pitch, never fold-mode values
             # (fold is an inference-side trick for models trained on stock
             # octave-folded labels). Only relevant when the corrector is
             # enabled in the per-user config.json.
             high_register = load_high_register_settings()
             high_register["mode"] = "true_pitch"
+            use_hpa = f0_method in ("hpa-rmvpe", "hpa-rmvpe-v4")
             self.model = RMVPE(
                 device=self.device,
+                model_name="hpa-v4.pt" if use_hpa else "rmvpe.pt",
                 sample_rate=self.sample_rate,
                 hop_size=self.hop_size,
                 high_register=high_register,
+                hpa=use_hpa,
             )
         elif f0_method == "fcpe":
             self.model = FCPE(
@@ -88,7 +91,7 @@ class FeatureInput:
     def compute_f0(self, x, p_len=None):
         if self.f0_method == "crepe":
             f0 = self.model.get_f0(x, self.f0_min, self.f0_max, p_len, "full")
-        elif self.f0_method == "rmvpe":
+        elif self.f0_method in ("rmvpe", "hpa-rmvpe", "hpa-rmvpe-v4"):
             f0 = self.model.get_f0(x, filter_radius=0.03)
         elif self.f0_method == "fcpe":
             f0 = self.model.get_f0(x, p_len, filter_radius=0.006)

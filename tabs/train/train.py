@@ -616,6 +616,7 @@ def train_tab():
                 choices=[
                     "crepe",
                     "rmvpe",
+                    "hpa-rmvpe",
                     # "fcpe"
                 ],
                 value="rmvpe",
@@ -847,6 +848,97 @@ def train_tab():
                 value="Auto",
                 interactive=True,
             )
+
+            with gr.Accordion(i18n("Optimization Extensions"), open=False):
+                with gr.Row():
+                    with gr.Column():
+                        multiscale_mel_loss = gr.Checkbox(
+                            label=i18n("Multi-Scale Mel Loss"),
+                            info=i18n(
+                                "Enable Multi-Scale Mel Spectrogram loss for sharper transients and harmonics."
+                            ),
+                            value=False,
+                            interactive=True,
+                        )
+                        use_cosine_lr = gr.Checkbox(
+                            label=i18n("Cosine Annealing LR"),
+                            info=i18n(
+                                "Use Cosine Annealing LR instead of ExponentialLR."
+                            ),
+                            value=False,
+                            interactive=True,
+                        )
+                        warmup_epochs = gr.Number(
+                            label=i18n("Warmup Epochs"),
+                            info=i18n(
+                                "Linear warmup epochs when Cosine LR is enabled."
+                            ),
+                            value=0,
+                            precision=0,
+                            minimum=0,
+                            interactive=True,
+                        )
+                        cosine_eta_min = gr.Number(
+                            label=i18n("Cosine Min LR (eta_min)"),
+                            info=i18n(
+                                "Minimum learning rate floor for Cosine Annealing LR."
+                            ),
+                            value=1e-6,
+                            minimum=0.0,
+                            interactive=True,
+                        )
+                        optimizer = gr.Dropdown(
+                            filterable=False,
+                            label=i18n("Optimizer"),
+                            choices=["AdamW", "RAdam", "AnyPrecisionAdamW"],
+                            value="AdamW",
+                            interactive=True,
+                        )
+                    with gr.Column():
+                        use_ema = gr.Checkbox(
+                            label=i18n("Generator EMA"),
+                            info=i18n(
+                                "Maintain FP32 Exponential Moving Average weights for Generator and export EMA weights."
+                            ),
+                            value=False,
+                            interactive=True,
+                        )
+                        ema_decay = gr.Slider(
+                            0.9,
+                            0.9999,
+                            value=0.999,
+                            step=0.0001,
+                            label=i18n("EMA Decay"),
+                            interactive=True,
+                        )
+                        d_lr_coeff = gr.Slider(
+                            0.1,
+                            2.0,
+                            value=1.0,
+                            step=0.05,
+                            label=i18n("Discriminator LR Coeff (TTUR)"),
+                            info=i18n(
+                                "Scale Discriminator LR relative to base LR (e.g. 0.5-0.8 for small datasets)."
+                            ),
+                            interactive=True,
+                        )
+                        g_lr_coeff = gr.Slider(
+                            0.1,
+                            2.0,
+                            value=1.0,
+                            step=0.05,
+                            label=i18n("Generator LR Coeff"),
+                            interactive=True,
+                        )
+                        grad_clip = gr.Number(
+                            label=i18n("Gradient Clip Norm"),
+                            info=i18n(
+                                "Max gradient norm clipping threshold (0 disables clipping)."
+                            ),
+                            value=0.0,
+                            minimum=0.0,
+                            interactive=True,
+                        )
 
         def enforce_terms(state, terms_accepted, *args):
             reset_buttons = (gr.update(visible=True), gr.update(visible=False))
@@ -1106,6 +1198,16 @@ def train_tab():
                     vocoder,
                     checkpointing,
                     shutdown_check,
+                    multiscale_mel_loss,
+                    use_cosine_lr,
+                    warmup_epochs,
+                    cosine_eta_min,
+                    use_ema,
+                    ema_decay,
+                    d_lr_coeff,
+                    g_lr_coeff,
+                    optimizer,
+                    grad_clip,
                 ],
                 outputs=[train_output_info, train_button, stop_train_button],
                 **queue_options,

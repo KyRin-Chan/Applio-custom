@@ -57,6 +57,14 @@ class F0Extractor:
                 device=self.config.device, high_register={"enabled": False}
             )
             f0 = predictor.get_f0(self.wav16k)
+        elif method in ("hpa-rmvpe", "hpa-rmvpe-v4"):
+            predictor = RMVPE(
+                device=self.config.device,
+                model_name="hpa-v4.pt",
+                high_register={"enabled": False},
+                hpa=True,
+            )
+            f0 = predictor.get_f0(self.wav16k)
         elif method in ("swift", "swiftf0", "swift-f0"):
             predictor = SWIFT(device=self.config.device)
             f0 = predictor.get_f0(self.wav16k, f0_min=self.f0_min, f0_max=self.f0_max)

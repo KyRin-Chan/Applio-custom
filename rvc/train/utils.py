@@ -31,7 +31,7 @@ def replace_keys_in_dict(d, old_key_part, new_key_part):
     return updated_dict
 
 
-def load_checkpoint(checkpoint_path, model, optimizer=None, load_opt=1):
+def load_checkpoint(checkpoint_path, model, optimizer=None, load_opt=1, ema=None):
     """
     Load a checkpoint into a model and optionally the optimizer.
 
@@ -40,6 +40,7 @@ def load_checkpoint(checkpoint_path, model, optimizer=None, load_opt=1):
         model (torch.nn.Module): The model to load the checkpoint into.
         optimizer (torch.optim.Optimizer, optional): The optimizer to load the state from. Defaults to None.
         load_opt (int, optional): Whether to load the optimizer state. Defaults to 1.
+        ema (ModelEMA, optional): EMA wrapper whose shadow state should be restored if present.
     """
     assert os.path.isfile(
         checkpoint_path
@@ -71,6 +72,12 @@ def load_checkpoint(checkpoint_path, model, optimizer=None, load_opt=1):
     if optimizer and load_opt == 1:
         optimizer.load_state_dict(checkpoint_dict.get("optimizer", {}))
 
+    if ema is not None:
+        if "ema" in checkpoint_dict:
+            ema.load_state_dict(checkpoint_dict["ema"])
+        else:
+            ema.reset_from_model(model)
+
     print(
         f"Loaded checkpoint '{checkpoint_path}' (epoch {checkpoint_dict['iteration']})"
     )
@@ -84,7 +91,7 @@ def load_checkpoint(checkpoint_path, model, optimizer=None, load_opt=1):
 
 
 def save_checkpoint(
-    model, optimizer, learning_rate, iteration, checkpoint_path, scaler
+    model, optimizer, learning_rate, iteration, checkpoint_path, scaler, ema=None
 ):
     """
     Save the model and optimizer state to a checkpoint file.
@@ -95,6 +102,8 @@ def save_checkpoint(
         learning_rate (float): The current learning rate.
         iteration (int): The current iteration.
         checkpoint_path (str): The path to save the checkpoint to.
+        scaler (torch.amp.GradScaler): GradScaler state.
+        ema (ModelEMA, optional): Optional EMA state to persist alongside the checkpoint.
     """
     state_dict = (
         model.module.state_dict() if hasattr(model, "module") else model.state_dict()
@@ -106,6 +115,8 @@ def save_checkpoint(
         "learning_rate": learning_rate,
         "scaler": scaler.state_dict(),
     }
+    if ema is not None:
+        checkpoint_data["ema"] = ema.state_dict()
 
     # Create a backwards-compatible checkpoint
     torch.save(

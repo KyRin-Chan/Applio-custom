@@ -25,6 +25,25 @@ def load_high_register_settings():
     return settings
 
 
+HPA_RMVPE_V4_URL = (
+    "https://huggingface.co/AnhP/Vietnamese-RVC-Project/resolve/main/predictors/hpa-v4.pt"
+)
+
+
+def ensure_hpa_rmvpe_model(model_name="hpa-v4.pt"):
+    """Ensure HPA-RMVPE v4 weights exist locally, downloading if missing."""
+    model_path = os.path.join("rvc", "models", "predictors", model_name)
+    if os.path.isfile(model_path) and os.path.getsize(model_path) > 0:
+        return model_path
+
+    from rvc.lib.tools.http_download import download_http
+
+    os.makedirs(os.path.dirname(model_path), exist_ok=True)
+    print(f"Downloading HPA-RMVPE weights ({model_name})...", flush=True)
+    download_http(HPA_RMVPE_V4_URL, model_path)
+    return model_path
+
+
 class RMVPE:
     def __init__(
         self,
@@ -33,10 +52,14 @@ class RMVPE:
         sample_rate=16000,
         hop_size=160,
         high_register=None,
+        hpa=False,
     ):
         self.device = device
         self.sample_rate = sample_rate
         self.hop_size = hop_size
+        self.hpa = hpa
+        if hpa and model_name == "rmvpe.pt":
+            model_name = "hpa-v4.pt"
         # high_register: settings for the high-register corrector (keys:
         # enabled, mode, f0_ceil). None reads them from the per-user config;
         # callers pass a dict to override (extraction pins the mode, realtime
@@ -59,9 +82,15 @@ class RMVPE:
                 torch.backends.cudnn.benchmark = False
         from rvc.lib.predictors.RMVPE import RMVPE0Predictor
 
+        model_path = (
+            ensure_hpa_rmvpe_model(model_name)
+            if hpa
+            else os.path.join("rvc", "models", "predictors", model_name)
+        )
         self.model = RMVPE0Predictor(
-            os.path.join("rvc", "models", "predictors", model_name),
+            model_path,
             device=self.device,
+            hpa=hpa,
         )
 
     def get_f0(self, x, filter_radius=0.03):

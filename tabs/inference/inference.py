@@ -746,6 +746,7 @@ def inference_tab():
                             choices=[
                                 "crepe",
                                 "rmvpe",
+                                "hpa-rmvpe",
                                 "fcpe",
                                 "swift",
                             ],
@@ -1115,6 +1116,7 @@ def inference_tab():
                             choices=[
                                 "crepe",
                                 "rmvpe",
+                                "hpa-rmvpe",
                                 "fcpe",
                                 "swift",
                             ],

@@ -513,6 +513,16 @@ def run_train_script(
     vocoder: str = "HiFi-GAN",
     checkpointing: bool = False,
     shutdown_check: bool = False,
+    multiscale_mel_loss: bool = False,
+    use_cosine_lr: bool = False,
+    warmup_epochs: int = 0,
+    cosine_eta_min: float = 1e-6,
+    use_ema: bool = False,
+    ema_decay: float = 0.999,
+    d_lr_coeff: float = 1.0,
+    g_lr_coeff: float = 1.0,
+    optimizer: str = "AdamW",
+    grad_clip: float = 0.0,
 ):
     if pretrained:
         if not custom_pretrained:
@@ -556,6 +566,26 @@ def run_train_script(
                 cleanup,
                 vocoder,
                 checkpointing,
+                "--multiscale-mel-loss",
+                multiscale_mel_loss,
+                "--use-cosine-lr",
+                use_cosine_lr,
+                "--warmup-epochs",
+                int(warmup_epochs),
+                "--cosine-eta-min",
+                cosine_eta_min,
+                "--use-ema",
+                use_ema,
+                "--ema-decay",
+                ema_decay,
+                "--d-lr-coeff",
+                d_lr_coeff,
+                "--g-lr-coeff",
+                g_lr_coeff,
+                "--optimizer",
+                optimizer,
+                "--grad-clip",
+                grad_clip,
             ],
         ),
     ]
@@ -759,6 +789,8 @@ def _infer_opts(func):
                 [
                     "crepe",
                     "rmvpe",
+                    "hpa-rmvpe",
+                    "hpa-rmvpe-v4",
                     "fcpe",
                     "hybrid[crepe+rmvpe]",
                     "hybrid[crepe+fcpe]",
@@ -1008,7 +1040,7 @@ def preprocess(**kwargs):
 @click.option("--model-name", required=True, help="Name of the model.")
 @click.option(
     "--f0-method",
-    type=click.Choice(["crepe", "rmvpe", "fcpe"]),
+    type=click.Choice(["crepe", "rmvpe", "hpa-rmvpe", "hpa-rmvpe-v4", "fcpe"]),
     default="rmvpe",
     help="Pitch extraction method.",
 )
@@ -1150,6 +1182,66 @@ def extract(**kwargs):
     default="Auto",
     help="Index file generation algorithm.",
 )
+@click.option(
+    "--multiscale-mel-loss",
+    is_flag=True,
+    default=False,
+    help="Enable Multi-Scale Mel Spectrogram loss.",
+)
+@click.option(
+    "--use-cosine-lr",
+    is_flag=True,
+    default=False,
+    help="Use Cosine Annealing LR scheduler instead of ExponentialLR.",
+)
+@click.option(
+    "--warmup-epochs",
+    type=int,
+    default=0,
+    help="Linear warmup epochs when Cosine LR is enabled.",
+)
+@click.option(
+    "--cosine-eta-min",
+    type=float,
+    default=1e-6,
+    help="Minimum learning rate for Cosine Annealing LR.",
+)
+@click.option(
+    "--use-ema",
+    is_flag=True,
+    default=False,
+    help="Maintain Exponential Moving Average (EMA) weights for Generator.",
+)
+@click.option(
+    "--ema-decay",
+    type=float,
+    default=0.999,
+    help="Decay factor for Generator EMA.",
+)
+@click.option(
+    "--d-lr-coeff",
+    type=float,
+    default=1.0,
+    help="Discriminator learning rate multiplier (TTUR).",
+)
+@click.option(
+    "--g-lr-coeff",
+    type=float,
+    default=1.0,
+    help="Generator learning rate multiplier.",
+)
+@click.option(
+    "--optimizer",
+    type=click.Choice(["AdamW", "RAdam", "AnyPrecisionAdamW"]),
+    default="AdamW",
+    help="Optimizer algorithm.",
+)
+@click.option(
+    "--grad-clip",
+    type=float,
+    default=0.0,
+    help="Max gradient norm clipping threshold (0 disables clipping).",
+)
 def train(**kwargs):
     """Train an RVC model."""
     result = run_train_script(
@@ -1170,6 +1262,16 @@ def train(**kwargs):
         d_pretrained_path=kwargs.get("d_pretrained_path"),
         vocoder=kwargs["vocoder"],
         checkpointing=kwargs["checkpointing"],
+        multiscale_mel_loss=kwargs["multiscale_mel_loss"],
+        use_cosine_lr=kwargs["use_cosine_lr"],
+        warmup_epochs=kwargs["warmup_epochs"],
+        cosine_eta_min=kwargs["cosine_eta_min"],
+        use_ema=kwargs["use_ema"],
+        ema_decay=kwargs["ema_decay"],
+        d_lr_coeff=kwargs["d_lr_coeff"],
+        g_lr_coeff=kwargs["g_lr_coeff"],
+        optimizer=kwargs["optimizer"],
+        grad_clip=kwargs["grad_clip"],
     )
     click.echo(result)
 

@@ -310,16 +310,30 @@ class E2E(nn.Module):
         inter_layers=4,
         in_channels=1,
         en_out_channels=16,
+        hpa=False,
     ):
         super(E2E, self).__init__()
-        self.unet = DeepUnet(
-            kernel_size,
-            n_blocks,
-            en_de_layers,
-            inter_layers,
-            in_channels,
-            en_out_channels,
-        )
+        if hpa:
+            from rvc.lib.predictors.HPA_RMVPE import HPADeepUnet
+
+            self.unet = HPADeepUnet(
+                in_channels=in_channels,
+                en_out_channels=en_out_channels,
+                base_channels=64,
+                hyperace_k=2,
+                hyperace_l=1,
+                num_hyperedges=16,
+                num_heads=4,
+            )
+        else:
+            self.unet = DeepUnet(
+                kernel_size,
+                n_blocks,
+                en_de_layers,
+                inter_layers,
+                in_channels,
+                en_out_channels,
+            )
         self.cnn = nn.Conv2d(en_out_channels, 3, (3, 3), padding=(1, 1))
         if n_gru:
             self.fc = nn.Sequential(
@@ -427,9 +441,10 @@ class RMVPE0Predictor:
         device (str, optional): Device to use for computation. Defaults to None, which uses CUDA if available.
     """
 
-    def __init__(self, model_path, device=None):
+    def __init__(self, model_path, device=None, hpa=False):
         self.resample_kernel = {}
-        model = E2E(4, 1, (2, 2))
+        self.hpa = hpa
+        model = E2E(4, 1, (2, 2), hpa=hpa)
         ckpt = torch.load(model_path, map_location="cpu", weights_only=True)
         model.load_state_dict(ckpt)
         model.eval()
@@ -461,13 +476,15 @@ class RMVPE0Predictor:
         cents_mapping = 20 * np.arange(N_CLASS) + 1997.3794084376191
         self.cents_mapping = np.pad(cents_mapping, (4, 4))
 
-    def mel2hidden(self, mel, chunk_size=32000):
+    def mel2hidden(self, mel, chunk_size=None):
         """
         Converts Mel-spectrogram features to hidden representation.
 
         Args:
             mel (torch.Tensor): Mel-spectrogram features.
         """
+        if chunk_size is None:
+            chunk_size = 8000 if self.hpa else 32000
         with torch.no_grad():
             n_frames = mel.shape[-1]
             mel = F.pad(
