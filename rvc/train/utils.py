@@ -1,12 +1,16 @@
 import os
 import glob
-import torch
+import threading
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+
+import matplotlib.pyplot as plt
 import numpy as np
 import soundfile as sf
-from collections import OrderedDict
-import matplotlib.pyplot as plt
+import torch
 
 MATPLOTLIB_FLAG = False
+_PLOT_LOCK = threading.Lock()
 
 
 def replace_keys_in_dict(d, old_key_part, new_key_part):
@@ -90,6 +94,70 @@ def load_checkpoint(checkpoint_path, model, optimizer=None, load_opt=1, ema=None
     )
 
 
+def snapshot_to_cpu(obj):
+    """Recursively copy tensors in a nested structure to CPU memory."""
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().to("cpu", copy=True)
+    if isinstance(obj, OrderedDict):
+        return OrderedDict((k, snapshot_to_cpu(v)) for k, v in obj.items())
+    if isinstance(obj, dict):
+        return {k: snapshot_to_cpu(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [snapshot_to_cpu(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(snapshot_to_cpu(v) for v in obj)
+    return obj
+
+
+def build_checkpoint_snapshot(
+    model, optimizer, learning_rate, iteration, scaler, ema=None
+):
+    """Build an isolated CPU-resident checkpoint payload for async or sync saving."""
+    state_dict = (
+        model.module.state_dict() if hasattr(model, "module") else model.state_dict()
+    )
+    checkpoint_data = {
+        "model": snapshot_to_cpu(state_dict),
+        "iteration": iteration,
+        "optimizer": snapshot_to_cpu(optimizer.state_dict()),
+        "learning_rate": learning_rate,
+        "scaler": snapshot_to_cpu(scaler.state_dict()),
+    }
+    if ema is not None:
+        checkpoint_data["ema"] = ema.state_dict()
+    return checkpoint_data
+
+
+def write_checkpoint_snapshot(checkpoint_data, checkpoint_path):
+    """Serialize and atomically replace a checkpoint file from a CPU snapshot."""
+    checkpoint_dir = os.path.dirname(checkpoint_path)
+    if checkpoint_dir:
+        os.makedirs(checkpoint_dir, exist_ok=True)
+    tmp_path = f"{checkpoint_path}.tmp.{os.getpid()}"
+    payload = replace_keys_in_dict(
+        replace_keys_in_dict(
+            checkpoint_data, ".parametrizations.weight.original1", ".weight_v"
+        ),
+        ".parametrizations.weight.original0",
+        ".weight_g",
+    )
+    try:
+        torch.save(payload, tmp_path)
+        os.replace(tmp_path, checkpoint_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+    print(
+        f"Saved model '{checkpoint_path}' (epoch {checkpoint_data['iteration']})",
+        flush=True,
+    )
+
+
 def save_checkpoint(
     model, optimizer, learning_rate, iteration, checkpoint_path, scaler, ema=None
 ):
@@ -105,32 +173,10 @@ def save_checkpoint(
         scaler (torch.amp.GradScaler): GradScaler state.
         ema (ModelEMA, optional): Optional EMA state to persist alongside the checkpoint.
     """
-    state_dict = (
-        model.module.state_dict() if hasattr(model, "module") else model.state_dict()
+    checkpoint_data = build_checkpoint_snapshot(
+        model, optimizer, learning_rate, iteration, scaler, ema=ema
     )
-    checkpoint_data = {
-        "model": state_dict,
-        "iteration": iteration,
-        "optimizer": optimizer.state_dict(),
-        "learning_rate": learning_rate,
-        "scaler": scaler.state_dict(),
-    }
-    if ema is not None:
-        checkpoint_data["ema"] = ema.state_dict()
-
-    # Create a backwards-compatible checkpoint
-    torch.save(
-        replace_keys_in_dict(
-            replace_keys_in_dict(
-                checkpoint_data, ".parametrizations.weight.original1", ".weight_v"
-            ),
-            ".parametrizations.weight.original0",
-            ".weight_g",
-        ),
-        checkpoint_path,
-    )
-
-    print(f"Saved model '{checkpoint_path}' (epoch {iteration})")
+    write_checkpoint_snapshot(checkpoint_data, checkpoint_path)
 
 
 def summarize(
@@ -187,24 +233,132 @@ def plot_spectrogram_to_numpy(spectrogram):
         spectrogram (numpy.ndarray): The spectrogram to plot.
     """
     global MATPLOTLIB_FLAG
-    if not MATPLOTLIB_FLAG:
-        plt.switch_backend("Agg")
-        MATPLOTLIB_FLAG = True
+    with _PLOT_LOCK:
+        if not MATPLOTLIB_FLAG:
+            plt.switch_backend("Agg")
+            MATPLOTLIB_FLAG = True
 
-    fig, ax = plt.subplots(figsize=(10, 2))
-    im = ax.imshow(spectrogram, aspect="auto", origin="lower", interpolation="none")
-    plt.colorbar(im, ax=ax)
-    plt.xlabel("Frames")
-    plt.ylabel("Channels")
-    plt.tight_layout()
+        fig, ax = plt.subplots(figsize=(10, 2))
+        im = ax.imshow(spectrogram, aspect="auto", origin="lower", interpolation="none")
+        plt.colorbar(im, ax=ax)
+        plt.xlabel("Frames")
+        plt.ylabel("Channels")
+        plt.tight_layout()
 
-    fig.canvas.draw()
-    buf = fig.canvas.renderer.buffer_rgba()
-    w, h = fig.canvas.get_width_height()
-    data = np.frombuffer(buf, dtype=np.uint8).reshape(h, w, 4)[..., :3]
+        fig.canvas.draw()
+        buf = fig.canvas.renderer.buffer_rgba()
+        w, h = fig.canvas.get_width_height()
+        data = np.frombuffer(buf, dtype=np.uint8).reshape(h, w, 4)[..., :3].copy()
 
-    plt.close(fig)
-    return data
+        plt.close(fig)
+        return data
+
+
+class AsyncTrainIO:
+    """
+    Background executors for TensorBoard rendering/logging and checkpoint saving.
+
+    All SummaryWriter operations run on a single-worker executor so TensorBoard
+    writes stay serialized and off the GPU training thread. Checkpoint serialization
+    and disk writes run on a separate single-worker executor with backpressure so
+    at most one CPU checkpoint snapshot is queued at a time.
+    """
+
+    def __init__(self):
+        self._tb_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="tb_render"
+        )
+        self._save_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="ckpt_save"
+        )
+        self._tb_last_future = None
+        self._tb_render_future = None
+        self._save_future = None
+
+    def submit_tb_scalars(self, writer, global_step, scalars):
+        """Log scalar metrics asynchronously on the single TensorBoard worker."""
+        if writer is None:
+            return
+        self._tb_last_future = self._tb_executor.submit(
+            summarize,
+            writer=writer,
+            global_step=global_step,
+            scalars=scalars,
+        )
+
+    def submit_tb(
+        self,
+        writer,
+        global_step,
+        scalars=None,
+        image_arrays=None,
+        audios=None,
+        audio_sample_rate=22050,
+        allow_skip_images=True,
+    ):
+        """Render spectrogram images and log TensorBoard summaries asynchronously."""
+        if writer is None:
+            return
+        scalars = scalars or {}
+        image_arrays = image_arrays or {}
+        audios = audios or {}
+
+        if (
+            allow_skip_images
+            and not audios
+            and self._tb_render_future is not None
+            and not self._tb_render_future.done()
+        ):
+            self.submit_tb_scalars(writer, global_step, scalars)
+            return
+
+        def _render_and_log():
+            images = {
+                k: plot_spectrogram_to_numpy(arr) for k, arr in image_arrays.items()
+            }
+            summarize(
+                writer=writer,
+                global_step=global_step,
+                images=images,
+                scalars=scalars,
+                audios=audios,
+                audio_sample_rate=audio_sample_rate,
+            )
+
+        future = self._tb_executor.submit(_render_and_log)
+        self._tb_last_future = future
+        if image_arrays or audios:
+            self._tb_render_future = future
+
+    def wait_saves(self):
+        """Wait for any in-flight checkpoint save/export job to finish."""
+        if self._save_future is not None:
+            future = self._save_future
+            self._save_future = None
+            future.result()
+
+    def submit_save(self, fn, *args, **kwargs):
+        """Wait for prior save completion, then run checkpoint/model saving asynchronously."""
+        self.wait_saves()
+        self._save_future = self._save_executor.submit(fn, *args, **kwargs)
+        return self._save_future
+
+    def flush(self):
+        """Wait for all pending TensorBoard and checkpoint jobs to finish."""
+        self.wait_saves()
+        if self._tb_last_future is not None:
+            future = self._tb_last_future
+            self._tb_last_future = None
+            self._tb_render_future = None
+            future.result()
+
+    def shutdown(self):
+        """Flush all pending background tasks and shut down worker threads."""
+        try:
+            self.flush()
+        finally:
+            self._save_executor.shutdown(wait=True)
+            self._tb_executor.shutdown(wait=True)
 
 
 def load_wav_to_torch(full_path):

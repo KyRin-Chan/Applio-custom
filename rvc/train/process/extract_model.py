@@ -52,12 +52,16 @@ def extract_model(
                 speakers_id = data.get("speakers_id", 1)
         else:
             dataset_length = None
+            embedder_model = None
+            speakers_id = 1
 
         model_author = load_config().get("model_author", None)
 
         opt = OrderedDict(
             weight={
-                key: value.half() for key, value in ckpt.items() if "enc_q" not in key
+                key: value.detach().to("cpu", dtype=torch.float16, copy=True)
+                for key, value in ckpt.items()
+                if "enc_q" not in key
             }
         )
         opt["config"] = [
@@ -97,18 +101,26 @@ def extract_model(
         opt["speakers_id"] = speakers_id
         opt["vocoder"] = vocoder
 
-        torch.save(
+        tmp_path = f"{model_path}.tmp.{os.getpid()}"
+        payload = replace_keys_in_dict(
             replace_keys_in_dict(
-                replace_keys_in_dict(
-                    opt, ".parametrizations.weight.original1", ".weight_v"
-                ),
-                ".parametrizations.weight.original0",
-                ".weight_g",
+                opt, ".parametrizations.weight.original1", ".weight_v"
             ),
-            model_path,
+            ".parametrizations.weight.original0",
+            ".weight_g",
         )
+        try:
+            torch.save(payload, tmp_path)
+            os.replace(tmp_path, model_path)
+        except Exception:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            raise
 
-        print(f"Saved model '{model_path}' (epoch {epoch} and step {step})")
+        print(f"Saved model '{model_path}' (epoch {epoch} and step {step})", flush=True)
 
     except Exception as error:
         print(f"An error occurred extracting the model: {error}")

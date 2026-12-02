@@ -7,6 +7,15 @@ def _unwrap_model(model):
     return model.module if hasattr(model, "module") else model
 
 
+def _instantiate_optimizer(optim_cls, params, lr, betas, eps, use_fused):
+    if use_fused and optim_cls is torch.optim.AdamW:
+        try:
+            return optim_cls(params, lr=lr, betas=betas, eps=eps, fused=True)
+        except (RuntimeError, TypeError):
+            pass
+    return optim_cls(params, lr=lr, betas=betas, eps=eps)
+
+
 def build_optimizers(
     net_g,
     net_d,
@@ -17,6 +26,7 @@ def build_optimizers(
     g_lr_coeff=1.0,
     d_lr_coeff=0.8,
     train_dtype=torch.float32,
+    use_fused=False,
 ):
     """Build generator and discriminator optimizers with optional TTUR scaling."""
     name = (optimizer_name or "AdamW").strip()
@@ -39,17 +49,22 @@ def build_optimizers(
             f"Unsupported optimizer '{optimizer_name}'. Choose from AdamW, RAdam, AnyPrecisionAdamW."
         )
 
-    optim_g = optim_cls(
-        net_g.parameters(),
+    betas_tuple = tuple(betas)
+    optim_g = _instantiate_optimizer(
+        optim_cls,
+        list(net_g.parameters()),
         lr=learning_rate * g_lr_coeff,
-        betas=tuple(betas),
+        betas=betas_tuple,
         eps=eps,
+        use_fused=use_fused,
     )
-    optim_d = optim_cls(
-        net_d.parameters(),
+    optim_d = _instantiate_optimizer(
+        optim_cls,
+        list(net_d.parameters()),
         lr=learning_rate * d_lr_coeff,
-        betas=tuple(betas),
+        betas=betas_tuple,
         eps=eps,
+        use_fused=use_fused,
     )
     return optim_g, optim_d
 
@@ -199,6 +214,9 @@ class ModelEMA:
         d = min(self.decay, (1.0 + self.updates) / (10.0 + self.updates))
         raw_model = _unwrap_model(model)
         with torch.no_grad():
+            shadow_list = []
+            src_list = []
+            fallback_pairs = []
             for k, v in raw_model.named_parameters():
                 src = v.detach()
                 if k not in self.shadow:
@@ -209,9 +227,26 @@ class ModelEMA:
                         else src.clone()
                     )
                 elif torch.is_floating_point(self.shadow[k]):
-                    self.shadow[k].mul_(d).add_(src.float(), alpha=1.0 - d)
+                    target = self.shadow[k]
+                    if target.device == src.device and target.dtype == src.dtype:
+                        shadow_list.append(target)
+                        src_list.append(src)
+                    else:
+                        fallback_pairs.append((target, src))
                 else:
                     self.shadow[k].copy_(src)
+
+            if shadow_list:
+                try:
+                    torch._foreach_mul_(shadow_list, d)
+                    torch._foreach_add_(shadow_list, src_list, alpha=1.0 - d)
+                except (RuntimeError, TypeError):
+                    for target, src in zip(shadow_list, src_list):
+                        target.mul_(d).add_(src.float(), alpha=1.0 - d)
+
+            for target, src in fallback_pairs:
+                target.mul_(d).add_(src.float(), alpha=1.0 - d)
+
             for k, v in raw_model.named_buffers():
                 src = v.detach()
                 if k not in self.shadow:
@@ -223,7 +258,7 @@ class ModelEMA:
         return {
             "decay": self.decay,
             "updates": self.updates,
-            "shadow": {k: v.detach().cpu() for k, v in self.shadow.items()},
+            "shadow": {k: v.detach().to("cpu", copy=True) for k, v in self.shadow.items()},
         }
 
     def load_state_dict(self, state):
@@ -253,11 +288,17 @@ class ModelEMA:
         backup = {}
         with torch.no_grad():
             for k, v in raw_model.named_parameters():
-                backup[k] = v.detach().cpu().clone()
+                try:
+                    backup[k] = v.detach().clone()
+                except torch.cuda.OutOfMemoryError:
+                    backup[k] = v.detach().cpu().clone()
                 if k in self.shadow:
                     v.copy_(self.shadow[k].to(device=v.device, dtype=v.dtype))
             for k, v in raw_model.named_buffers():
-                backup[k] = v.detach().cpu().clone()
+                try:
+                    backup[k] = v.detach().clone()
+                except torch.cuda.OutOfMemoryError:
+                    backup[k] = v.detach().cpu().clone()
                 if k in self.shadow:
                     v.copy_(self.shadow[k].to(device=v.device, dtype=v.dtype))
         try:

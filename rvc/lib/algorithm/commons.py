@@ -51,20 +51,19 @@ def slice_segments(
         segment_size (int, optional): The size of each segment. Defaults to 4.
         dim (int, optional): The dimension to slice across (2D or 3D tensors). Defaults to 2.
     """
+    if dim not in (2, 3):
+        raise ValueError(f"Unsupported dim={dim}; expected 2 or 3.")
+
+    if x.size(0) == 0:
+        return x[:, :segment_size] if dim == 2 else x[:, :, :segment_size]
+
+    ids = torch.as_tensor(ids_str, device=x.device, dtype=torch.long)
+    offsets = torch.arange(segment_size, device=x.device, dtype=torch.long)
+    indices = ids.unsqueeze(1) + offsets.unsqueeze(0)
+
     if dim == 2:
-        ret = torch.zeros_like(x[:, :segment_size])
-    elif dim == 3:
-        ret = torch.zeros_like(x[:, :, :segment_size])
-
-    for i in range(x.size(0)):
-        idx_str = ids_str[i].item()
-        idx_end = idx_str + segment_size
-        if dim == 2:
-            ret[i] = x[i, idx_str:idx_end]
-        else:
-            ret[i] = x[i, :, idx_str:idx_end]
-
-    return ret
+        return torch.gather(x, 1, indices)
+    return torch.gather(x, 2, indices.unsqueeze(1).expand(-1, x.size(1), -1))
 
 
 def rand_slice_segments(x, x_lengths=None, segment_size=4):
@@ -117,6 +116,26 @@ def sequence_mask(length: torch.Tensor, max_length: Optional[int] = None):
     return x.unsqueeze(0) < length.unsqueeze(1)
 
 
+def grad_norm_tensor(parameters, norm_type: float = 2.0) -> torch.Tensor:
+    """
+    Calculates norm of parameter gradients as a tensor on the parameter device
+    without forcing a CPU-GPU synchronization.
+    """
+    if isinstance(parameters, torch.Tensor):
+        parameters = [parameters]
+
+    grads = [p.grad.detach() for p in parameters if p.grad is not None]
+    if not grads:
+        return torch.tensor(0.0)
+
+    try:
+        norms = torch._foreach_norm(grads, norm_type)
+    except (RuntimeError, TypeError):
+        norms = [g.norm(norm_type) for g in grads]
+
+    return torch.linalg.vector_norm(torch.stack(norms), ord=norm_type)
+
+
 def grad_norm(parameters, norm_type: float = 2.0):
     """
     Calculates norm of parameter gradients
@@ -125,14 +144,4 @@ def grad_norm(parameters, norm_type: float = 2.0):
         parameters: The list of parameters to clip.
         norm_type: The type of norm to use for clipping.
     """
-    if isinstance(parameters, torch.Tensor):
-        parameters = [parameters]
-
-    parameters = [p for p in parameters if p.grad is not None]
-
-    if not parameters:
-        return 0.0
-
-    return torch.linalg.vector_norm(
-        torch.stack([p.grad.norm(norm_type) for p in parameters]), ord=norm_type
-    ).item()
+    return grad_norm_tensor(parameters, norm_type=norm_type).item()

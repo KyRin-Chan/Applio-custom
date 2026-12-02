@@ -39,13 +39,17 @@ from rvc.train.mel_processing import (
 )
 from rvc.train.optim_utils import ModelEMA, build_optimizers, build_schedulers
 from rvc.train.utils import (
+    AsyncTrainIO,
     HParams,
+    build_checkpoint_snapshot,
     latest_checkpoint_path,
     load_checkpoint,
     load_wav_to_torch,
     plot_spectrogram_to_numpy,
     save_checkpoint,
+    snapshot_to_cpu,
     summarize,
+    write_checkpoint_snapshot,
 )
 
 # Zluda hijack
@@ -434,9 +438,16 @@ def run(
         shuffle=True,
     )
 
+    if device.type == "mps":
+        num_workers = 2
+    elif sys.platform == "win32":
+        num_workers = 4
+    else:
+        num_workers = min(8, max(4, (os.cpu_count() or 4) // max(1, n_gpus)))
+
     train_loader = DataLoader(
         train_dataset,
-        num_workers=2 if device.type == "mps" else 4,
+        num_workers=num_workers,
         shuffle=False,
         pin_memory=device.type == "cuda",
         collate_fn=collate_fn,
@@ -529,6 +540,7 @@ def run(
         g_lr_coeff=g_lr_coeff,
         d_lr_coeff=d_lr_coeff,
         train_dtype=train_dtype,
+        use_fused=(device.type == "cuda" and not is_amd),
     )
     if multiscale_mel_loss:
         fn_mel_loss = MultiScaleMelSpectrogramLoss(sample_rate=config.data.sample_rate)
@@ -672,28 +684,36 @@ def run(
             sid.to(device),
         )
 
-    for epoch in range(epoch_str, total_epoch + 1):
-        train_and_evaluate(
-            rank,
-            epoch,
-            config,
-            [net_g, net_d],
-            [optim_g, optim_d],
-            [train_loader, None],
-            [writer_eval],
-            cache,
-            custom_save_every_weights,
-            custom_total_epoch,
-            device,
-            device_id,
-            reference,
-            fn_mel_loss,
-            scaler,
-            ema_g=ema_g,
-        )
+    async_io = AsyncTrainIO() if rank == 0 else None
+    try:
+        for epoch in range(epoch_str, total_epoch + 1):
+            train_and_evaluate(
+                rank,
+                epoch,
+                config,
+                [net_g, net_d],
+                [optim_g, optim_d],
+                [train_loader, None],
+                [writer_eval],
+                cache,
+                custom_save_every_weights,
+                custom_total_epoch,
+                device,
+                device_id,
+                reference,
+                fn_mel_loss,
+                scaler,
+                ema_g=ema_g,
+                async_io=async_io,
+            )
 
-        scheduler_g.step()
-        scheduler_d.step()
+            scheduler_g.step()
+            scheduler_d.step()
+    finally:
+        if async_io is not None:
+            async_io.shutdown()
+        if writer_eval is not None:
+            writer_eval.close()
 
 
 def train_and_evaluate(
@@ -713,6 +733,7 @@ def train_and_evaluate(
     fn_mel_loss,
     scaler,
     ema_g=None,
+    async_io=None,
 ):
     """
     Trains and evaluates the model for one epoch.
@@ -762,6 +783,7 @@ def train_and_evaluate(
         data_iterator = enumerate(train_loader)
 
     epoch_recorder = EpochRecorder()
+    epoch_gen_losses = []
     num_batches = max(1, len(train_loader))
     # Keep machine-readable counters in the live bar so both terminal capture
     # and the desktop job stream can track batches without separate log rows.
@@ -819,29 +841,25 @@ def train_and_evaluate(
                     y_d_hat_r, y_d_hat_g, _, _ = net_d(wave, y_hat.detach())
                 loss_disc, _, _ = discriminator_loss(y_d_hat_r, y_d_hat_g)
                 # Discriminator backward and update
-                optim_d.zero_grad()
+                optim_d.zero_grad(set_to_none=True)
                 if train_dtype == torch.float16:
                     scaler.scale(loss_disc).backward()
                     scaler.unscale_(optim_d)
                     if grad_clip_d > 0:
-                        grad_norm_d = float(
-                            torch.nn.utils.clip_grad_norm_(
-                                net_d.parameters(), grad_clip_d
-                            )
-                        )
+                        grad_norm_d = torch.nn.utils.clip_grad_norm_(
+                            net_d.parameters(), grad_clip_d
+                        ).detach()
                     else:
-                        grad_norm_d = commons.grad_norm(net_d.parameters())
+                        grad_norm_d = commons.grad_norm_tensor(net_d.parameters())
                     scaler.step(optim_d)
                 else:
                     loss_disc.backward()
                     if grad_clip_d > 0:
-                        grad_norm_d = float(
-                            torch.nn.utils.clip_grad_norm_(
-                                net_d.parameters(), grad_clip_d
-                            )
-                        )
+                        grad_norm_d = torch.nn.utils.clip_grad_norm_(
+                            net_d.parameters(), grad_clip_d
+                        ).detach()
                     else:
-                        grad_norm_d = commons.grad_norm(net_d.parameters())
+                        grad_norm_d = commons.grad_norm_tensor(net_d.parameters())
                     optim_d.step()
 
             net_d.requires_grad_(False)
@@ -881,35 +899,32 @@ def train_and_evaluate(
             loss_gen, _ = generator_loss(y_d_hat_g)
             loss_gen_all = loss_gen + loss_fm + loss_mel + loss_kl
 
-            if loss_gen_all.item() < lowest_value["value"]:
-                lowest_value = {
-                    "step": global_step,
-                    "value": loss_gen_all.item(),
-                    "epoch": epoch,
-                }
-            optim_g.zero_grad()
+            if rank == 0:
+                epoch_gen_losses.append((global_step, loss_gen_all.detach()))
+
+            optim_g.zero_grad(set_to_none=True)
             g_step_applied = True
             if train_dtype == torch.float16:
                 scale_before = scaler.get_scale()
                 scaler.scale(loss_gen_all).backward()
                 scaler.unscale_(optim_g)
                 if grad_clip_g > 0:
-                    grad_norm_g = float(
-                        torch.nn.utils.clip_grad_norm_(net_g.parameters(), grad_clip_g)
-                    )
+                    grad_norm_g = torch.nn.utils.clip_grad_norm_(
+                        net_g.parameters(), grad_clip_g
+                    ).detach()
                 else:
-                    grad_norm_g = commons.grad_norm(net_g.parameters())
+                    grad_norm_g = commons.grad_norm_tensor(net_g.parameters())
                 scaler.step(optim_g)
                 scaler.update()
                 g_step_applied = scaler.get_scale() >= scale_before
             else:
                 loss_gen_all.backward()
                 if grad_clip_g > 0:
-                    grad_norm_g = float(
-                        torch.nn.utils.clip_grad_norm_(net_g.parameters(), grad_clip_g)
-                    )
+                    grad_norm_g = torch.nn.utils.clip_grad_norm_(
+                        net_g.parameters(), grad_clip_g
+                    ).detach()
                 else:
-                    grad_norm_g = commons.grad_norm(net_g.parameters())
+                    grad_norm_g = commons.grad_norm_tensor(net_g.parameters())
                 optim_g.step()
 
             if ema_g is not None and g_step_applied:
@@ -932,34 +947,43 @@ def train_and_evaluate(
             if rank == 0 and global_step % 50 == 0:
                 # logging rolling averages
                 scalar_dict = {
-                    "grad_avg_50/norm_d": sum(avg_losses["grad_d_50"])
-                    / len(avg_losses["grad_d_50"]),
-                    "grad_avg_50/norm_g": sum(avg_losses["grad_g_50"])
-                    / len(avg_losses["grad_g_50"]),
+                    "grad_avg_50/norm_d": torch.mean(
+                        torch.stack(list(avg_losses["grad_d_50"]))
+                    ).item(),
+                    "grad_avg_50/norm_g": torch.mean(
+                        torch.stack(list(avg_losses["grad_g_50"]))
+                    ).item(),
                     "loss_avg_50/d/adv": torch.mean(
                         torch.stack(list(avg_losses["disc_loss_50"]))
-                    ),
+                    ).item(),
                     "loss_avg_50/g/adv": torch.mean(
                         torch.stack(list(avg_losses["adv_loss_50"]))
-                    ),
+                    ).item(),
                     "loss_avg_50/g/fm": torch.mean(
                         torch.stack(list(avg_losses["fm_loss_50"]))
-                    ),
+                    ).item(),
                     "loss_avg_50/g/kl": torch.mean(
                         torch.stack(list(avg_losses["kl_loss_50"]))
-                    ),
+                    ).item(),
                     "loss_avg_50/g/mel": torch.mean(
                         torch.stack(list(avg_losses["mel_loss_50"]))
-                    ),
+                    ).item(),
                     "loss_avg_50/g/total": torch.mean(
                         torch.stack(list(avg_losses["gen_loss_50"]))
-                    ),
+                    ).item(),
                 }
-                summarize(
-                    writer=writer,
-                    global_step=global_step,
-                    scalars=scalar_dict,
-                )
+                if async_io is not None:
+                    async_io.submit_tb_scalars(
+                        writer=writer,
+                        global_step=global_step,
+                        scalars=scalar_dict,
+                    )
+                else:
+                    summarize(
+                        writer=writer,
+                        global_step=global_step,
+                        scalars=scalar_dict,
+                    )
 
             pbar.set_description_str(
                 f"epoch={epoch} | step={global_step}",
@@ -969,11 +993,20 @@ def train_and_evaluate(
         # Show the final batch even when an epoch finishes before mininterval.
         pbar.refresh()
     # end of tqdm
-    with torch.no_grad():
-        torch.cuda.empty_cache()
 
     # Logging and checkpointing
     if rank == 0:
+        if epoch_gen_losses:
+            loss_vals = torch.stack([item[1] for item in epoch_gen_losses])
+            min_idx = int(torch.argmin(loss_vals).item())
+            min_val = float(loss_vals[min_idx].item())
+            if min_val < lowest_value["value"]:
+                lowest_value = {
+                    "step": epoch_gen_losses[min_idx][0],
+                    "value": min_val,
+                    "epoch": epoch,
+                }
+
         # used for tensorboard chart - all/mel
         mel = spec_to_mel_torch(
             spec,
@@ -1009,27 +1042,26 @@ def train_and_evaluate(
         lr_d = optim_d.param_groups[0]["lr"]
 
         scalar_dict = {
-            "loss/g/total": loss_gen_all,
-            "loss/d/adv": loss_disc,
-            "learning_rate": lr,
-            "learning_rate_d": lr_d,
-            "grad/norm_d": grad_norm_d,
-            "grad/norm_g": grad_norm_g,
-            "loss/g/adv": loss_gen,
-            "loss/g/fm": loss_fm,
-            "loss/g/mel": loss_mel,
-            "loss/g/kl": loss_kl,
+            "loss/g/total": float(loss_gen_all.detach().item()),
+            "loss/d/adv": float(loss_disc.detach().item()),
+            "learning_rate": float(lr),
+            "learning_rate_d": float(lr_d),
+            "grad/norm_d": float(grad_norm_d.detach().item()),
+            "grad/norm_g": float(grad_norm_g.detach().item()),
+            "loss/g/adv": float(loss_gen.detach().item()),
+            "loss/g/fm": float(loss_fm.detach().item()),
+            "loss/g/mel": float(loss_mel.detach().item()),
+            "loss/g/kl": float(loss_kl.detach().item()),
         }
 
-        image_dict = {
-            "slice/mel_org": plot_spectrogram_to_numpy(y_mel[0].data.cpu().numpy()),
-            "slice/mel_gen": plot_spectrogram_to_numpy(y_hat_mel[0].data.cpu().numpy()),
-            "all/mel": plot_spectrogram_to_numpy(mel[0].data.cpu().numpy()),
+        image_arrays = {
+            "slice/mel_org": y_mel[0].detach().cpu().numpy(),
+            "slice/mel_gen": y_hat_mel[0].detach().cpu().numpy(),
+            "all/mel": mel[0].detach().cpu().numpy(),
         }
 
+        audio_dict = {}
         if epoch % save_every_epoch == 0:
-            if device.type == "cuda":
-                torch.cuda.empty_cache()
             was_training = net_g.training
             net_g.eval()
             try:
@@ -1053,9 +1085,25 @@ def train_and_evaluate(
             finally:
                 if was_training:
                     net_g.train()
-                if device.type == "cuda":
-                    torch.cuda.empty_cache()
             audio_dict = {f"gen/audio_{global_step:07d}": audio_out}
+
+        is_final_epoch = epoch >= custom_total_epoch
+        if async_io is not None:
+            async_io.submit_tb(
+                writer=writer,
+                global_step=global_step,
+                scalars=scalar_dict,
+                image_arrays=image_arrays,
+                audios=audio_dict,
+                audio_sample_rate=config.data.sample_rate,
+                allow_skip_images=(
+                    epoch % save_every_epoch != 0 and not is_final_epoch
+                ),
+            )
+        else:
+            image_dict = {
+                k: plot_spectrogram_to_numpy(arr) for k, arr in image_arrays.items()
+            }
             summarize(
                 writer=writer,
                 global_step=global_step,
@@ -1063,13 +1111,6 @@ def train_and_evaluate(
                 scalars=scalar_dict,
                 audios=audio_dict,
                 audio_sample_rate=config.data.sample_rate,
-            )
-        else:
-            summarize(
-                writer=writer,
-                global_step=global_step,
-                images=image_dict,
-                scalars=scalar_dict,
             )
 
     # Save checkpoint
@@ -1090,36 +1131,17 @@ def train_and_evaluate(
         print(record, flush=True)
 
         # Save weights every N epochs
-        if epoch % save_every_epoch == 0:
-            checkpoint_suffix = f"{2333333 if save_only_latest else global_step}.pth"
-            save_checkpoint(
-                net_g,
-                optim_g,
-                config.train.learning_rate,
-                epoch,
-                os.path.join(experiment_dir, "G_" + checkpoint_suffix),
-                scaler,
-                ema=ema_g,
-            )
-            save_checkpoint(
-                net_d,
-                optim_d,
-                config.train.learning_rate,
-                epoch,
-                os.path.join(experiment_dir, "D_" + checkpoint_suffix),
-                scaler,
-            )
-            if custom_save_every_weights:
-                model_add.append(
-                    os.path.join(
-                        experiment_dir, f"{model_name}_{epoch}e_{global_step}s.pth"
-                    )
+        if epoch % save_every_epoch == 0 and custom_save_every_weights:
+            model_add.append(
+                os.path.join(
+                    experiment_dir, f"{model_name}_{epoch}e_{global_step}s.pth"
                 )
+            )
 
         # Check completion
         if epoch >= custom_total_epoch:
             print(
-                f"Training has been successfully completed with {epoch} epoch, {global_step} steps and {round(loss_gen_all.item(), 3)} loss gen.",
+                f"Training has been successfully completed with {epoch} epoch, {global_step} steps and {round(scalar_dict['loss/g/total'], 3)} loss gen.",
                 flush=True,
             )
             print(
@@ -1134,34 +1156,100 @@ def train_and_evaluate(
             )
             done = True
 
-        # Clean-up old best epochs
-        for m in model_del:
-            os.remove(m)
+        if epoch % save_every_epoch == 0 or model_add or model_del:
+            if async_io is not None:
+                async_io.wait_saves()
 
-        if model_add:
-            ckpt = (
-                ema_g.export_state_dict(net_g)
-                if ema_g is not None
-                else (
-                    net_g.module.state_dict()
-                    if hasattr(net_g, "module")
-                    else net_g.state_dict()
+            ckpt_jobs = []
+            if epoch % save_every_epoch == 0:
+                checkpoint_suffix = (
+                    f"{2333333 if save_only_latest else global_step}.pth"
                 )
-            )
-            for m in model_add:
-                if not os.path.exists(m):
-                    extract_model(
-                        ckpt=ckpt,
-                        sr=config.data.sample_rate,
-                        name=model_name,
-                        model_path=m,
-                        epoch=epoch,
-                        step=global_step,
-                        hps=hps,
-                        vocoder=vocoder,
+                ckpt_jobs.append(
+                    (
+                        build_checkpoint_snapshot(
+                            net_g,
+                            optim_g,
+                            config.train.learning_rate,
+                            epoch,
+                            scaler,
+                            ema=ema_g,
+                        ),
+                        os.path.join(experiment_dir, "G_" + checkpoint_suffix),
                     )
+                )
+                ckpt_jobs.append(
+                    (
+                        build_checkpoint_snapshot(
+                            net_d,
+                            optim_d,
+                            config.train.learning_rate,
+                            epoch,
+                            scaler,
+                        ),
+                        os.path.join(experiment_dir, "D_" + checkpoint_suffix),
+                    )
+                )
+
+            export_ckpt = None
+            if model_add:
+                raw_export_ckpt = (
+                    ema_g.export_state_dict(net_g)
+                    if ema_g is not None
+                    else (
+                        net_g.module.state_dict()
+                        if hasattr(net_g, "module")
+                        else net_g.state_dict()
+                    )
+                )
+                export_ckpt = snapshot_to_cpu(raw_export_ckpt)
+
+            def _run_save_jobs(
+                jobs, del_paths, add_paths, export_state, save_epoch, save_step
+            ):
+                for snapshot, ckpt_path in jobs:
+                    write_checkpoint_snapshot(snapshot, ckpt_path)
+                for m in del_paths:
+                    os.remove(m)
+                if add_paths:
+                    for m in add_paths:
+                        if not os.path.exists(m):
+                            extract_model(
+                                ckpt=export_state,
+                                sr=config.data.sample_rate,
+                                name=model_name,
+                                model_path=m,
+                                epoch=save_epoch,
+                                step=save_step,
+                                hps=hps,
+                                vocoder=vocoder,
+                            )
+
+            if async_io is not None:
+                async_io.submit_save(
+                    _run_save_jobs,
+                    ckpt_jobs,
+                    list(model_del),
+                    list(model_add),
+                    export_ckpt,
+                    epoch,
+                    global_step,
+                )
+            else:
+                _run_save_jobs(
+                    ckpt_jobs,
+                    list(model_del),
+                    list(model_add),
+                    export_ckpt,
+                    epoch,
+                    global_step,
+                )
 
         if done:
+            if async_io is not None:
+                async_io.shutdown()
+            if writer is not None:
+                writer.close()
             # Clean-up process IDs from config.json
             pid_file_path = os.path.join(experiment_dir, "config.json")
             with open(pid_file_path, "r", encoding="utf-8") as pid_file:
@@ -1171,9 +1259,6 @@ def train_and_evaluate(
                 json.dump(pid_data, pid_file, indent=4)
             print(f"Model {model_name} trained successfully.")
             os._exit(0)
-
-        with torch.no_grad():
-            torch.cuda.empty_cache()
 
 
 if __name__ == "__main__":
