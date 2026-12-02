@@ -279,10 +279,16 @@ if [[ "$USING_SYSTEM_TORCH" -eq 1 ]]; then
       relax_torch25_pins "$FILTERED_REQ"
     fi
 
-    if ! uv pip install -r "$FILTERED_REQ" -c "$CONSTRAINTS_FILE" --python "$VENV_PY"; then
+    if ! uv pip install -r "$FILTERED_REQ" -c "$CONSTRAINTS_FILE" \
+      --extra-index-url "https://download.pytorch.org/whl/${SYS_CUDA_TAG}" \
+      --index-strategy unsafe-best-match \
+      --python "$VENV_PY"; then
       log "Strict pins conflicted with container environment; relaxing transformers and numpy pins and retrying..."
       relax_torch25_pins "$FILTERED_REQ"
-      uv pip install -r "$FILTERED_REQ" -c "$CONSTRAINTS_FILE" --python "$VENV_PY"
+      uv pip install -r "$FILTERED_REQ" -c "$CONSTRAINTS_FILE" \
+        --extra-index-url "https://download.pytorch.org/whl/${SYS_CUDA_TAG}" \
+        --index-strategy unsafe-best-match \
+        --python "$VENV_PY"
     fi
 
     rm -rf "$TMP_DIR"
@@ -331,10 +337,16 @@ else
       # Let uv handle PEP 508 markers (; sys_platform != "win32") natively
       build_filtered_requirements "$FILTERED_REQ"
 
-      if ! uv pip install -r "$FILTERED_REQ" -c "$CONSTRAINTS_FILE" --python "$VENV_PY"; then
+      if ! uv pip install -r "$FILTERED_REQ" -c "$CONSTRAINTS_FILE" \
+        --extra-index-url "https://download.pytorch.org/whl/cu121" \
+        --index-strategy unsafe-best-match \
+        --python "$VENV_PY"; then
         log "Strict pins conflicted with torch==2.5.1; relaxing transformers and numpy pins and retrying..."
         relax_torch25_pins "$FILTERED_REQ"
-        uv pip install -r "$FILTERED_REQ" -c "$CONSTRAINTS_FILE" --python "$VENV_PY"
+        uv pip install -r "$FILTERED_REQ" -c "$CONSTRAINTS_FILE" \
+          --extra-index-url "https://download.pytorch.org/whl/cu121" \
+          --index-strategy unsafe-best-match \
+          --python "$VENV_PY"
       fi
 
       rm -rf "$TMP_DIR"
