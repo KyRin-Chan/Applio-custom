@@ -1141,7 +1141,7 @@ def train_tab():
             total_epoch = gr.Slider(
                 1,
                 10000,
-                200,
+                500,
                 step=1,
                 label=i18n("Total Epoch"),
                 info=i18n(
@@ -1155,7 +1155,7 @@ def train_tab():
                 "Pre-calculated using the exact bucket sampler from filelist.txt (or sliced_audios before feature extraction)."
             ),
             value=estimate_training_steps(
-                "my-project", 12, 200, "40000", str(get_number_of_gpus())
+                "my-project", 12, 500, "40000", str(get_number_of_gpus())
             ),
             interactive=False,
         )
