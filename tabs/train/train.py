@@ -1275,9 +1275,9 @@ def train_tab():
                         multiscale_mel_loss = gr.Checkbox(
                             label=i18n("Multi-Scale Mel Loss"),
                             info=i18n(
-                                "Auto-enabled for RefineGAN / RefineGAN (Legacy); disabled by default for HiFi-GAN. You can still toggle it manually."
+                                "Enable Multi-Scale Mel Spectrogram loss (recommended for RefineGAN)."
                             ),
-                            value=False,
+                            value=True,
                             interactive=True,
                         )
                         use_cosine_lr = gr.Checkbox(
@@ -1560,11 +1560,10 @@ def train_tab():
                     }, {"interactive": False, "__type__": "update", "value": "HiFi-GAN"}
 
             def toggle_vocoder(vocoder, current_sr):
-                use_multiscale = vocoder in ("RefineGAN", "RefineGAN (Legacy)")
                 if vocoder == "HiFi-GAN":
                     choices = ["32000", "40000", "48000"]
                     value = current_sr if current_sr in choices else "40000"
-                    sr_update = {
+                    return {
                         "choices": choices,
                         "__type__": "update",
                         "value": value,
@@ -1572,12 +1571,11 @@ def train_tab():
                 else:
                     choices = ["24000", "32000", "40000", "48000"]
                     value = current_sr if current_sr in choices else "32000"
-                    sr_update = {
+                    return {
                         "choices": choices,
                         "__type__": "update",
                         "value": value,
                     }
-                return sr_update, gr.update(value=use_multiscale)
 
             architecture.change(
                 fn=toggle_architecture,
@@ -1587,7 +1585,7 @@ def train_tab():
             vocoder.change(
                 fn=toggle_vocoder,
                 inputs=[vocoder, sampling_rate],
-                outputs=[sampling_rate, multiscale_mel_loss],
+                outputs=[sampling_rate],
             )
             refresh_click = refresh.click(
                 fn=refresh_models_and_datasets,

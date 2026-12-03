@@ -513,7 +513,7 @@ def run_train_script(
     vocoder: str = "HiFi-GAN",
     checkpointing: bool = False,
     shutdown_check: bool = False,
-    multiscale_mel_loss: bool = None,
+    multiscale_mel_loss: bool = True,
     use_cosine_lr: bool = True,
     warmup_epochs: int = 2,
     cosine_eta_min: float = 1e-5,
@@ -549,12 +549,6 @@ def run_train_script(
     else:
         pg, pd = "", ""
 
-    effective_multiscale_mel = (
-        vocoder in ("RefineGAN", "RefineGAN (Legacy)")
-        if multiscale_mel_loss is None
-        else multiscale_mel_loss
-    )
-
     train_script_path = os.path.join(
         current_script_directory, "rvc", "train", "train.py"
     )
@@ -579,7 +573,7 @@ def run_train_script(
                 vocoder,
                 checkpointing,
                 "--multiscale-mel-loss",
-                effective_multiscale_mel,
+                multiscale_mel_loss,
                 "--use-cosine-lr",
                 use_cosine_lr,
                 "--warmup-epochs",
@@ -1231,8 +1225,8 @@ def extract(**kwargs):
 )
 @click.option(
     "--multiscale-mel-loss/--no-multiscale-mel-loss",
-    default=None,
-    help="Enable Multi-Scale Mel Spectrogram loss (defaults to enabled for RefineGAN, disabled for HiFi-GAN).",
+    default=True,
+    help="Enable Multi-Scale Mel Spectrogram loss.",
 )
 @click.option(
     "--use-cosine-lr/--no-cosine-lr",

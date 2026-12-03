@@ -91,7 +91,7 @@ checkpointing = _strtobool(sys.argv[14])
 
 def _parse_extra_train_args(argv):
     parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--multiscale-mel-loss", type=_strtobool, default=None)
+    parser.add_argument("--multiscale-mel-loss", type=_strtobool, default=True)
     parser.add_argument("--use-cosine-lr", type=_strtobool, default=True)
     parser.add_argument("--warmup-epochs", type=int, default=2)
     parser.add_argument("--cosine-eta-min", type=float, default=1e-5)
@@ -126,10 +126,7 @@ d_lr_coeff = extra_args.d_lr_coeff
 g_lr_coeff = extra_args.g_lr_coeff
 auto_scale_lr = extra_args.auto_scale_lr
 d_step_per_g_step = 1
-if extra_args.multiscale_mel_loss is None:
-    multiscale_mel_loss = vocoder in ("RefineGAN", "RefineGAN (Legacy)")
-else:
-    multiscale_mel_loss = extra_args.multiscale_mel_loss
+multiscale_mel_loss = extra_args.multiscale_mel_loss
 use_cosine_lr = extra_args.use_cosine_lr
 warmup_epochs = extra_args.warmup_epochs
 cosine_eta_min = extra_args.cosine_eta_min
