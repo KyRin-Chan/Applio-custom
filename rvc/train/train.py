@@ -985,7 +985,6 @@ def train_and_evaluate(
         data_iterator = enumerate(train_loader)
 
     epoch_recorder = EpochRecorder()
-    epoch_gen_losses = []
     num_batches = max(1, len(train_loader))
     # Keep machine-readable counters in the live bar so both terminal capture
     # and the desktop job stream can track batches without separate log rows.
@@ -1103,9 +1102,6 @@ def train_and_evaluate(
             loss_gen, _ = generator_loss(y_d_hat_g, weights=g_disc_weights)
             loss_gen_all = loss_gen + loss_fm + loss_mel + loss_kl
 
-            if rank == 0:
-                epoch_gen_losses.append((global_step, loss_gen_all.detach()))
-
             optim_g.zero_grad(set_to_none=True)
             g_step_applied = True
             if train_dtype == torch.float16:
@@ -1176,6 +1172,14 @@ def train_and_evaluate(
                         torch.stack(list(avg_losses["gen_loss_50"]))
                     ).item(),
                 }
+                if len(avg_losses["mel_loss_50"]) >= 50:
+                    mel_50 = scalar_dict["loss_avg_50/g/mel"]
+                    if mel_50 < lowest_value["value"]:
+                        lowest_value = {
+                            "step": global_step,
+                            "value": mel_50,
+                            "epoch": epoch,
+                        }
                 if async_io is not None:
                     async_io.submit_tb_scalars(
                         writer=writer,
@@ -1200,17 +1204,6 @@ def train_and_evaluate(
 
     # Logging and checkpointing
     if rank == 0:
-        if epoch_gen_losses:
-            loss_vals = torch.stack([item[1] for item in epoch_gen_losses])
-            min_idx = int(torch.argmin(loss_vals).item())
-            min_val = float(loss_vals[min_idx].item())
-            if min_val < lowest_value["value"]:
-                lowest_value = {
-                    "step": epoch_gen_losses[min_idx][0],
-                    "value": min_val,
-                    "epoch": epoch,
-                }
-
         is_final_epoch = epoch >= custom_total_epoch
         should_log_images = (
             epoch == 1 or epoch % save_every_epoch == 0 or is_final_epoch
@@ -1338,13 +1331,23 @@ def train_and_evaluate(
 
     if rank == 0:
         # Print training progress
-        lowest_value_rounded = round(lowest_value["value"], 3)
+        mel_window = list(avg_losses["mel_loss_50"])
+        current_mel_avg = (
+            round(torch.mean(torch.stack(mel_window)).item(), 3)
+            if mel_window
+            else None
+        )
 
         record = f"{model_name} | epoch={epoch} | step={global_step} | {epoch_recorder.record()}"
-        if epoch > 1:
-            record = (
-                record
-                + f" | lowest_value={lowest_value_rounded} (epoch {lowest_value['epoch']} and step {lowest_value['step']})"
+        if current_mel_avg is not None:
+            if len(mel_window) >= 50:
+                record += f" | mel_50={current_mel_avg}"
+            else:
+                record += f" | mel_avg({len(mel_window)})={current_mel_avg}"
+        if lowest_value["step"] > 0:
+            record += (
+                f" | best_mel_50={round(lowest_value['value'], 3)}"
+                f" (epoch {lowest_value['epoch']}, step {lowest_value['step']})"
             )
         print(record, flush=True)
 
@@ -1362,10 +1365,16 @@ def train_and_evaluate(
                 f"Training has been successfully completed with {epoch} epoch, {global_step} steps and {round(scalar_dict['loss/g/total'], 3)} loss gen.",
                 flush=True,
             )
-            print(
-                f"Lowest generator loss: {lowest_value_rounded} at epoch {lowest_value['epoch']}, step {lowest_value['step']}",
-                flush=True,
-            )
+            if lowest_value["step"] > 0:
+                print(
+                    f"Lowest loss_avg_50/g/mel: {round(lowest_value['value'], 3)} at epoch {lowest_value['epoch']}, step {lowest_value['step']}",
+                    flush=True,
+                )
+            elif current_mel_avg is not None:
+                print(
+                    f"Final rolling mel loss ({len(mel_window)} steps): {current_mel_avg}",
+                    flush=True,
+                )
             # Final model
             model_add.append(
                 os.path.join(
