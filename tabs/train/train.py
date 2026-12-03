@@ -1,6 +1,7 @@
 import os
 import shutil
 import sys
+import tarfile
 import zipfile
 from multiprocessing import cpu_count
 
@@ -90,6 +91,19 @@ if not os.path.exists(datasets_path):
 
 datasets_path_relative = os.path.relpath(datasets_path, now_dir)
 
+sup_archiveext = (".tar.gz", ".tgz", ".zip", ".tar")
+
+
+def _is_supported_archive(filename):
+    return filename.lower().endswith(sup_archiveext)
+
+
+def _archive_stem(filename):
+    lower = filename.lower()
+    if lower.endswith(".tar.gz"):
+        return filename[:-7]
+    return os.path.splitext(filename)[0]
+
 
 def get_datasets_list():
     return [
@@ -99,8 +113,178 @@ def get_datasets_list():
     ]
 
 
+def get_dataset_archives_list():
+    return sorted(
+        os.path.join(dirpath, filename)
+        for dirpath, _, filenames in os.walk(datasets_path_relative)
+        for filename in filenames
+        if _is_supported_archive(filename)
+    )
+
+
 def refresh_datasets():
     return {"choices": path_choices(sorted(get_datasets_list())), "__type__": "update"}
+
+
+def _decode_zip_filename(info):
+    if info.flag_bits & 0x800:
+        return info.filename
+    raw = info.filename.encode("cp437", errors="replace")
+    for encoding in ("utf-8", "gbk"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return info.filename
+
+
+def _is_ignored_archive_member(parts):
+    if not parts:
+        return True
+    if any(part == "__MACOSX" for part in parts):
+        return True
+    basename = parts[-1]
+    return basename == ".DS_Store" or basename.startswith("._")
+
+
+def _parse_archive_parts(member_name):
+    normalized = member_name.replace("\\", "/")
+    if normalized.startswith("/") or os.path.splitdrive(normalized)[0]:
+        raise ValueError(f"Unsafe archive entry path: {member_name}")
+    parts = tuple(part for part in normalized.split("/") if part and part != ".")
+    if any(part == ".." for part in parts):
+        raise ValueError(f"Unsafe archive entry path: {member_name}")
+    return parts
+
+
+def _find_extracted_dataset_dir(target_dir):
+    audio_exts = tuple(f".{ext}" for ext in sup_audioext)
+    if any(
+        entry.is_file() and entry.name.lower().endswith(audio_exts)
+        for entry in os.scandir(target_dir)
+    ):
+        return os.path.relpath(target_dir, now_dir)
+    for dirpath, dirnames, filenames in os.walk(target_dir):
+        dirnames.sort()
+        if any(filename.lower().endswith(audio_exts) for filename in filenames):
+            return os.path.relpath(dirpath, now_dir)
+    return os.path.relpath(target_dir, now_dir)
+
+
+def _extract_entries(entries, target_dir, open_stream):
+    if not entries:
+        raise ValueError("The archive does not contain any extractable files.")
+
+    first_parts = {parts[0] for parts, _ in entries}
+    strip_root = len(first_parts) == 1 and all(len(parts) >= 2 for parts, _ in entries)
+
+    extracted_count = 0
+    for parts, member in entries:
+        rel_parts = parts[1:] if strip_root else parts
+        if not rel_parts:
+            continue
+        dest_path = os.path.abspath(os.path.join(target_dir, *rel_parts))
+        if os.path.commonpath([target_dir, dest_path]) != target_dir:
+            raise ValueError(f"Unsafe archive destination path: {'/'.join(parts)}")
+        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+        with open_stream(member) as src, open(dest_path, "wb") as dst:
+            shutil.copyfileobj(src, dst)
+        extracted_count += 1
+
+    if extracted_count == 0:
+        raise ValueError("The archive does not contain any extractable files.")
+    return extracted_count
+
+
+def _extract_archive_to_dataset(archive_path, target_name=None):
+    if not os.path.isfile(archive_path) or not _is_supported_archive(archive_path):
+        raise ValueError(f"Unsupported archive file: {archive_path}")
+
+    raw_name = (target_name or "").strip() or _archive_stem(
+        os.path.basename(archive_path)
+    )
+    folder_name = format_title(raw_name)
+    if not folder_name or folder_name in (".", ".."):
+        folder_name = "dataset"
+
+    datasets_root_abs = os.path.abspath(datasets_path)
+    target_dir = os.path.abspath(os.path.join(datasets_root_abs, folder_name))
+    if (
+        os.path.commonpath([datasets_root_abs, target_dir]) != datasets_root_abs
+        or target_dir == datasets_root_abs
+    ):
+        raise ValueError(f"Invalid dataset folder name: {folder_name}")
+
+    os.makedirs(target_dir, exist_ok=True)
+
+    lower = archive_path.lower()
+    if lower.endswith(".zip"):
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            entries = []
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                parts = _parse_archive_parts(_decode_zip_filename(info))
+                if _is_ignored_archive_member(parts):
+                    continue
+                entries.append((parts, info))
+            extracted_count = _extract_entries(entries, target_dir, zf.open)
+    else:
+        with tarfile.open(archive_path, "r:*") as tf:
+            entries = []
+            for member in tf.getmembers():
+                if not member.isfile():
+                    continue
+                parts = _parse_archive_parts(member.name)
+                if _is_ignored_archive_member(parts):
+                    continue
+                entries.append((parts, member))
+
+            def _open_tar_member(member):
+                stream = tf.extractfile(member)
+                if stream is None:
+                    raise ValueError(f"Unable to read archive entry: {member.name}")
+                return stream
+
+            extracted_count = _extract_entries(entries, target_dir, _open_tar_member)
+
+    return _find_extracted_dataset_dir(target_dir), extracted_count
+
+
+def extract_dataset_archive(archive_path, delete_archive=False):
+    if not archive_path:
+        gr.Warning(i18n("Please select a dataset archive to extract."))
+        return gr.update(), gr.update()
+
+    datasets_root_abs = os.path.abspath(datasets_path)
+    abs_archive = os.path.abspath(os.path.join(now_dir, archive_path))
+    if (
+        os.path.commonpath([datasets_root_abs, abs_archive]) != datasets_root_abs
+        or not os.path.isfile(abs_archive)
+    ):
+        gr.Warning(i18n("Failed to extract archive."))
+        return gr.update(), gr.update(
+            choices=path_choices(get_dataset_archives_list()),
+            value=None,
+        )
+
+    try:
+        rel_dir, extracted_count = _extract_archive_to_dataset(abs_archive)
+        if delete_archive:
+            os.remove(abs_archive)
+    except Exception as exc:
+        print(f"An error occurred extracting dataset archive: {exc}")
+        gr.Warning(f"{i18n('Failed to extract archive.')} {exc}")
+        return gr.update(), gr.update()
+
+    datasets = sorted(get_datasets_list())
+    archives = get_dataset_archives_list()
+    selected_dataset = rel_dir if rel_dir in datasets else None
+    gr.Info(f"{i18n('Archive extracted successfully.')} ({extracted_count} -> {rel_dir})")
+    return (
+        gr.update(choices=path_choices(datasets), value=selected_dataset),
+        gr.update(choices=path_choices(archives), value=None),
+    )
 
 
 # Model Names
@@ -125,6 +309,7 @@ def refresh_models_and_datasets():
     return (
         {"choices": sorted(get_models_list()), "__type__": "update"},
         {"choices": path_choices(sorted(get_datasets_list())), "__type__": "update"},
+        {"choices": path_choices(get_dataset_archives_list()), "__type__": "update"},
     )
 
 
@@ -189,9 +374,29 @@ def save_drop_model(dropbox):
 
 # Drop Dataset
 def save_drop_dataset_audio(dropbox, dataset_name):
+    if not dropbox:
+        return None, gr.update()
+    if _is_supported_archive(dropbox):
+        try:
+            relative_dataset_path, extracted_count = _extract_archive_to_dataset(
+                dropbox, target_name=dataset_name or None
+            )
+            datasets = sorted(get_datasets_list())
+            selected_dataset = (
+                relative_dataset_path if relative_dataset_path in datasets else None
+            )
+            gr.Info(
+                f"{i18n('Archive extracted successfully.')} ({extracted_count} -> {relative_dataset_path})"
+            )
+            return None, gr.update(choices=path_choices(datasets), value=selected_dataset)
+        except Exception as exc:
+            print(f"An error occurred extracting uploaded dataset archive: {exc}")
+            gr.Warning(f"{i18n('Failed to extract archive.')} {exc}")
+            return None, gr.update()
+
     if not dataset_name:
         gr.Info(i18n("Please enter a valid dataset name. Please try again."))
-        return None, None
+        return None, gr.update()
     else:
         file_extension = os.path.splitext(dropbox)[1][1:].lower()
         if file_extension not in sup_audioext:
@@ -200,6 +405,7 @@ def save_drop_dataset_audio(dropbox, dataset_name):
                     "The file you dropped is not a valid audio file. Please try again."
                 )
             )
+            return None, gr.update()
         else:
             dataset_name = format_title(dataset_name)
             audio_file = format_title(os.path.basename(dropbox))
@@ -218,7 +424,10 @@ def save_drop_dataset_audio(dropbox, dataset_name):
             dataset_path = os.path.dirname(destination_path)
             relative_dataset_path = os.path.relpath(dataset_path, now_dir)
 
-            return None, relative_dataset_path
+            return None, gr.update(
+                choices=path_choices(sorted(get_datasets_list())),
+                value=relative_dataset_path,
+            )
 
 
 # Drop Custom Embedder
@@ -503,6 +712,26 @@ def train_tab():
             allow_custom_value=True,
             interactive=True,
         )
+        with gr.Row():
+            dataset_archive = gr.Dropdown(
+                label=i18n("Dataset Archive"),
+                info=i18n(
+                    "Select a compressed dataset archive in assets/datasets to extract."
+                ),
+                choices=path_choices(get_dataset_archives_list()),
+                value=None,
+                interactive=True,
+                scale=3,
+            )
+            with gr.Column(scale=1):
+                extract_archive_button = gr.Button(
+                    i18n("Unzip Dataset"), variant="secondary"
+                )
+                delete_archive_after_extract = gr.Checkbox(
+                    label=i18n("Delete archive after extracting"),
+                    value=False,
+                    interactive=True,
+                )
         dataset_creator = gr.Checkbox(
             label=i18n("Dataset Creator"),
             value=False,
@@ -960,7 +1189,7 @@ def train_tab():
                         use_mrd_hybrid = gr.Checkbox(
                             label=i18n("Hybrid MRD Spectral Discriminator"),
                             info=i18n(
-                                "Attach 3 multi-resolution STFT discriminators (MRD) onto v2 MPD during training; compatible with v2/KLM pretrains and keeps exported G weights unchanged."
+                                "Add MRD spectral heads to v2 discriminator during training (keeps G compatible)."
                             ),
                             value=False,
                             interactive=True,
@@ -973,6 +1202,14 @@ def train_tab():
                             value=2,
                             precision=0,
                             minimum=0,
+                            interactive=True,
+                        )
+                        torch_compile = gr.Checkbox(
+                            label=i18n("Torch Compile (Decoder & Discriminator)"),
+                            info=i18n(
+                                "Compile fixed-shape net_g.dec and net_d with torch.compile to reduce CPU kernel launch overhead on Linux/CUDA (~30-60s warmup on epoch 1)."
+                            ),
+                            value=False,
                             interactive=True,
                         )
 
@@ -1163,7 +1400,12 @@ def train_tab():
             refresh.click(
                 fn=refresh_models_and_datasets,
                 inputs=[],
-                outputs=[model_name, dataset_path],
+                outputs=[model_name, dataset_path, dataset_archive],
+            )
+            extract_archive_button.click(
+                fn=extract_dataset_archive,
+                inputs=[dataset_archive, delete_archive_after_extract],
+                outputs=[dataset_path, dataset_archive],
             )
             dataset_creator.change(
                 fn=toggle_visible,
@@ -1251,6 +1493,7 @@ def train_tab():
                     grad_clip_d,
                     use_mrd_hybrid,
                     mrd_warmup_epochs,
+                    torch_compile,
                 ],
                 outputs=[train_output_info, train_button, stop_train_button],
                 **queue_options,

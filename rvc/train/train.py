@@ -11,6 +11,7 @@ if sys.platform == "darwin":
 
 os.environ["USE_LIBUV"] = "0" if sys.platform == "win32" else "1"
 import argparse
+import contextlib
 import datetime
 import glob
 import json
@@ -103,6 +104,7 @@ def _parse_extra_train_args(argv):
     parser.add_argument("--grad-clip-d", type=float, default=0.0)
     parser.add_argument("--use-mrd-hybrid", type=_strtobool, default=False)
     parser.add_argument("--mrd-warmup-epochs", type=int, default=2)
+    parser.add_argument("--torch-compile", type=_strtobool, default=False)
     args, unknown = parser.parse_known_args(argv)
     if unknown:
         print(f"Warning: Ignoring unrecognized training args: {unknown}")
@@ -130,6 +132,7 @@ grad_clip_d = (
 )
 use_mrd_hybrid = extra_args.use_mrd_hybrid
 mrd_warmup_epochs = max(0, extra_args.mrd_warmup_epochs)
+use_torch_compile = extra_args.torch_compile
 disc_version = "v2"
 
 if vocoder == "RefineGAN":
@@ -740,6 +743,27 @@ def run(
         if ema_g is not None:
             ema_g = ModelEMA(net_g, decay=ema_decay)
 
+    if use_torch_compile:
+        if device.type == "cuda" and not is_amd and hasattr(net_d, "compile"):
+            raw_g = net_g.module if hasattr(net_g, "module") else net_g
+            raw_d = net_d.module if hasattr(net_d, "module") else net_d
+            try:
+                raw_g.dec.compile(mode="default")
+                raw_d.compile(mode="default")
+                if rank == 0:
+                    print(
+                        "Enabled targeted torch.compile (mode='default') for net_g.dec and net_d."
+                    )
+            except Exception as e:
+                if rank == 0:
+                    print(
+                        f"Warning: Failed to enable torch.compile ({e}); continuing in eager mode."
+                    )
+        elif rank == 0:
+            print(
+                "Warning: torch.compile requested, but requires non-AMD CUDA and PyTorch 2.x; continuing in eager mode."
+            )
+
     # Initialize schedulers
     scheduler_g, scheduler_d = build_schedulers(
         optim_g,
@@ -972,7 +996,9 @@ def train_and_evaluate(
                 with torch.amp.autocast(
                     device_type="cuda", enabled=use_amp, dtype=train_dtype
                 ):
-                    y_d_hat_r, y_d_hat_g, _, _ = net_d(wave, y_hat.detach())
+                    y_d_hat_r, y_d_hat_g, _, _ = net_d(
+                        wave, y_hat.detach(), return_fmap=False
+                    )
                 loss_disc, _, _ = discriminator_loss(y_d_hat_r, y_d_hat_g)
                 # Discriminator backward and update
                 optim_d.zero_grad(set_to_none=True)
@@ -1002,7 +1028,7 @@ def train_and_evaluate(
                 device_type="cuda", enabled=use_amp, dtype=train_dtype
             ):
                 # Generator backward and update
-                _, y_d_hat_g, fmap_r, fmap_g = net_d(wave, y_hat)
+                _, y_d_hat_g, fmap_r, fmap_g = net_d(wave, y_hat, detach_real=True)
 
             if multiscale_mel_loss:
                 loss_mel = fn_mel_loss(wave, y_hat) * config.train.c_mel / 3.0
@@ -1141,36 +1167,49 @@ def train_and_evaluate(
                     "epoch": epoch,
                 }
 
-        # used for tensorboard chart - all/mel
-        mel = spec_to_mel_torch(
-            spec,
-            config.data.filter_length,
-            config.data.n_mel_channels,
-            config.data.sample_rate,
-            config.data.mel_fmin,
-            config.data.mel_fmax,
+        is_final_epoch = epoch >= custom_total_epoch
+        should_log_images = (
+            epoch == 1 or epoch % save_every_epoch == 0 or is_final_epoch
         )
-        # used for tensorboard chart - slice/mel_org
-        if randomized:
-            y_mel = commons.slice_segments(
-                mel,
-                ids_slice,
-                config.train.segment_size // config.data.hop_length,
-                dim=3,
+
+        if should_log_images:
+            # used for tensorboard chart - all/mel
+            mel = spec_to_mel_torch(
+                spec,
+                config.data.filter_length,
+                config.data.n_mel_channels,
+                config.data.sample_rate,
+                config.data.mel_fmin,
+                config.data.mel_fmax,
             )
+            # used for tensorboard chart - slice/mel_org
+            if randomized:
+                y_mel = commons.slice_segments(
+                    mel,
+                    ids_slice,
+                    config.train.segment_size // config.data.hop_length,
+                    dim=3,
+                )
+            else:
+                y_mel = mel
+            # used for tensorboard chart - slice/mel_gen
+            y_hat_mel = mel_spectrogram_torch(
+                y_hat.float().squeeze(1),
+                config.data.filter_length,
+                config.data.n_mel_channels,
+                config.data.sample_rate,
+                config.data.hop_length,
+                config.data.win_length,
+                config.data.mel_fmin,
+                config.data.mel_fmax,
+            )
+            image_arrays = {
+                "slice/mel_org": y_mel[0].detach().cpu().numpy(),
+                "slice/mel_gen": y_hat_mel[0].detach().cpu().numpy(),
+                "all/mel": mel[0].detach().cpu().numpy(),
+            }
         else:
-            y_mel = mel
-        # used for tensorboard chart - slice/mel_gen
-        y_hat_mel = mel_spectrogram_torch(
-            y_hat.float().squeeze(1),
-            config.data.filter_length,
-            config.data.n_mel_channels,
-            config.data.sample_rate,
-            config.data.hop_length,
-            config.data.win_length,
-            config.data.mel_fmin,
-            config.data.mel_fmax,
-        )
+            image_arrays = {}
 
         lr = optim_g.param_groups[0]["lr"]
         lr_d = optim_d.param_groups[0]["lr"]
@@ -1188,32 +1227,36 @@ def train_and_evaluate(
             "loss/g/kl": float(loss_kl.detach().item()),
         }
 
-        image_arrays = {
-            "slice/mel_org": y_mel[0].detach().cpu().numpy(),
-            "slice/mel_gen": y_hat_mel[0].detach().cpu().numpy(),
-            "all/mel": mel[0].detach().cpu().numpy(),
-        }
-
         audio_dict = {}
         if epoch % save_every_epoch == 0:
             was_training = net_g.training
             net_g.eval()
+            stance_ctx = (
+                torch.compiler.set_stance("force_eager")
+                if (
+                    use_torch_compile
+                    and hasattr(torch, "compiler")
+                    and hasattr(torch.compiler, "set_stance")
+                )
+                else contextlib.nullcontext()
+            )
             try:
-                with torch.amp.autocast(
-                    device_type="cuda", enabled=use_amp, dtype=train_dtype
-                ):
-                    with torch.no_grad():
-                        if ema_g is not None:
-                            with ema_g.average_parameters(net_g):
+                with stance_ctx:
+                    with torch.amp.autocast(
+                        device_type="cuda", enabled=use_amp, dtype=train_dtype
+                    ):
+                        with torch.no_grad():
+                            if ema_g is not None:
+                                with ema_g.average_parameters(net_g):
+                                    if hasattr(net_g, "module"):
+                                        o, *_ = net_g.module.infer(*reference)
+                                    else:
+                                        o, *_ = net_g.infer(*reference)
+                            else:
                                 if hasattr(net_g, "module"):
                                     o, *_ = net_g.module.infer(*reference)
                                 else:
                                     o, *_ = net_g.infer(*reference)
-                        else:
-                            if hasattr(net_g, "module"):
-                                o, *_ = net_g.module.infer(*reference)
-                            else:
-                                o, *_ = net_g.infer(*reference)
                 audio_out = o[0, :, :].detach().cpu()
                 del o
             finally:
@@ -1221,7 +1264,6 @@ def train_and_evaluate(
                     net_g.train()
             audio_dict = {f"gen/audio_{global_step:07d}": audio_out}
 
-        is_final_epoch = epoch >= custom_total_epoch
         if async_io is not None:
             async_io.submit_tb(
                 writer=writer,
@@ -1230,9 +1272,7 @@ def train_and_evaluate(
                 image_arrays=image_arrays,
                 audios=audio_dict,
                 audio_sample_rate=config.data.sample_rate,
-                allow_skip_images=(
-                    epoch % save_every_epoch != 0 and not is_final_epoch
-                ),
+                allow_skip_images=not should_log_images,
             )
         else:
             image_dict = {

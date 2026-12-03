@@ -526,6 +526,7 @@ def run_train_script(
     grad_clip_d: float = 0.0,
     use_mrd_hybrid: bool = False,
     mrd_warmup_epochs: int = 2,
+    torch_compile: bool = False,
 ):
     if pretrained:
         if not custom_pretrained:
@@ -595,6 +596,8 @@ def run_train_script(
                 use_mrd_hybrid,
                 "--mrd-warmup-epochs",
                 int(mrd_warmup_epochs),
+                "--torch-compile",
+                torch_compile,
             ],
         ),
     ]
@@ -1266,6 +1269,11 @@ def extract(**kwargs):
     default=2,
     help="Epochs to ramp up hybrid MRD generator loss weight from 0 to 1.",
 )
+@click.option(
+    "--torch-compile/--no-torch-compile",
+    default=False,
+    help="Compile fixed-shape generator decoder and discriminator with torch.compile (Linux/CUDA recommended).",
+)
 def train(**kwargs):
     """Train an RVC model."""
     result = run_train_script(
@@ -1299,6 +1307,7 @@ def train(**kwargs):
         grad_clip_d=kwargs["grad_clip_d"],
         use_mrd_hybrid=kwargs["use_mrd_hybrid"],
         mrd_warmup_epochs=kwargs["mrd_warmup_epochs"],
+        torch_compile=kwargs["torch_compile"],
     )
     click.echo(result)
 

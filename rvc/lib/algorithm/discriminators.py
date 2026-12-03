@@ -6,6 +6,12 @@ from torch.nn.utils.parametrizations import spectral_norm, weight_norm
 from rvc.lib.algorithm.commons import get_padding
 from rvc.lib.algorithm.residuals import LRELU_SLOPE
 
+_compiler_disable = (
+    torch.compiler.disable
+    if hasattr(torch, "compiler") and hasattr(torch.compiler, "disable")
+    else (lambda fn: fn)
+)
+
 
 class MultiPeriodDiscriminator(torch.nn.Module):
     """
@@ -54,19 +60,64 @@ class MultiPeriodDiscriminator(torch.nn.Module):
             ]
         )
 
-    def forward(self, y, y_hat):
+    def forward(
+        self,
+        y,
+        y_hat,
+        return_fmap: bool = True,
+        detach_real: bool = False,
+    ):
         y_d_rs, y_d_gs, fmap_rs, fmap_gs = [], [], [], []
+        if (
+            self.training
+            and not self.checkpointing
+            and not detach_real
+            and not y.requires_grad
+            and not y_hat.requires_grad
+            and y.shape == y_hat.shape
+        ):
+            y_both = torch.cat([y, y_hat], dim=0)
+            for d in self.discriminators:
+                y_d_both, fmap_both = d(y_both)
+                y_d_r, y_d_g = y_d_both.chunk(2, dim=0)
+                y_d_rs.append(y_d_r)
+                y_d_gs.append(y_d_g)
+                if return_fmap:
+                    fmap_r, fmap_g = [], []
+                    for f in fmap_both:
+                        r_f, g_f = f.chunk(2, dim=0)
+                        fmap_r.append(r_f)
+                        fmap_g.append(g_f)
+                    fmap_rs.append(fmap_r)
+                    fmap_gs.append(fmap_g)
+                else:
+                    fmap_rs.append([])
+                    fmap_gs.append([])
+            return y_d_rs, y_d_gs, fmap_rs, fmap_gs
+
         for d in self.discriminators:
             if self.training and self.checkpointing:
-                y_d_r, fmap_r = checkpoint(d, y, use_reentrant=False)
+                if detach_real:
+                    with torch.no_grad():
+                        y_d_r, fmap_r = d(y)
+                else:
+                    y_d_r, fmap_r = checkpoint(d, y, use_reentrant=False)
                 y_d_g, fmap_g = checkpoint(d, y_hat, use_reentrant=False)
             else:
-                y_d_r, fmap_r = d(y)
+                if detach_real:
+                    with torch.no_grad():
+                        y_d_r, fmap_r = d(y)
+                else:
+                    y_d_r, fmap_r = d(y)
                 y_d_g, fmap_g = d(y_hat)
             y_d_rs.append(y_d_r)
             y_d_gs.append(y_d_g)
-            fmap_rs.append(fmap_r)
-            fmap_gs.append(fmap_g)
+            if return_fmap:
+                fmap_rs.append(fmap_r)
+                fmap_gs.append(fmap_g)
+            else:
+                fmap_rs.append([])
+                fmap_gs.append([])
 
         return y_d_rs, y_d_gs, fmap_rs, fmap_gs
 
@@ -180,6 +231,11 @@ class DiscriminatorR(torch.nn.Module):
 
         self.resolution = resolution
         self.lrelu_slope = 0.1
+        self.register_buffer(
+            "window",
+            torch.ones(resolution[2], dtype=torch.float32),
+            persistent=False,
+        )
         norm_f = spectral_norm if use_spectral_norm else weight_norm
 
         self.convs = torch.nn.ModuleList(
@@ -244,6 +300,7 @@ class DiscriminatorR(torch.nn.Module):
 
         return torch.flatten(x, 1, -1), fmap
 
+    @_compiler_disable
     def spectrogram(self, x):
         n_fft, hop_length, win_length = self.resolution
         pad = int((n_fft - hop_length) / 2)
@@ -253,12 +310,13 @@ class DiscriminatorR(torch.nn.Module):
             (pad, pad),
             mode="reflect",
         ).squeeze(1)
+        window = self.window.to(device=x.device, dtype=torch.float32)
         x = torch.stft(
             x,
             n_fft=n_fft,
             hop_length=hop_length,
             win_length=win_length,
-            window=torch.ones(win_length, device=x.device, dtype=torch.float32),
+            window=window,
             center=False,
             return_complex=True,
         )
