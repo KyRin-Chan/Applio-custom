@@ -15,6 +15,7 @@ import contextlib
 import datetime
 import glob
 import json
+import shutil
 from collections import deque
 from random import randint, shuffle
 from time import time as ttime
@@ -755,20 +756,38 @@ def run(
 
     if use_torch_compile:
         if device.type == "cuda" and not is_amd and hasattr(net_d, "compile"):
-            raw_g = net_g.module if hasattr(net_g, "module") else net_g
-            raw_d = net_d.module if hasattr(net_d, "module") else net_d
-            try:
-                raw_g.dec.compile(mode="default")
-                raw_d.compile(mode="default")
+            has_cxx = True
+            if sys.platform != "win32":
+                cxx_candidates = [
+                    os.environ.get("CXX"),
+                    "g++",
+                    "clang++",
+                    "c++",
+                ]
+                has_cxx = any(c and shutil.which(c) for c in cxx_candidates)
+            if not has_cxx:
                 if rank == 0:
                     print(
-                        "Enabled targeted torch.compile (mode='default') for net_g.dec and net_d."
+                        "Warning: torch.compile requires a C++ compiler (g++), which was not found. "
+                        "Install it (e.g. `apt-get update && apt-get install -y g++`) to use torch.compile; continuing in eager mode."
                     )
-            except Exception as e:
-                if rank == 0:
-                    print(
-                        f"Warning: Failed to enable torch.compile ({e}); continuing in eager mode."
-                    )
+            else:
+                raw_g = net_g.module if hasattr(net_g, "module") else net_g
+                raw_d = net_d.module if hasattr(net_d, "module") else net_d
+                try:
+                    if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "config"):
+                        torch._dynamo.config.suppress_errors = True
+                    raw_g.dec.compile(mode="default")
+                    raw_d.compile(mode="default")
+                    if rank == 0:
+                        print(
+                            "Enabled targeted torch.compile (mode='default') for net_g.dec and net_d."
+                        )
+                except Exception as e:
+                    if rank == 0:
+                        print(
+                            f"Warning: Failed to enable torch.compile ({e}); continuing in eager mode."
+                        )
         elif rank == 0:
             print(
                 "Warning: torch.compile requested, but requires non-AMD CUDA and PyTorch 2.x; continuing in eager mode."

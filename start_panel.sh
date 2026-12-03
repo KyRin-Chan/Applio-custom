@@ -140,8 +140,8 @@ check_existing_deployment() {
     DEPLOY_REASON="Missing app.py or venv python ($VENV_PY)"
     return 1
   fi
-  if ! command -v cloudflared >/dev/null 2>&1 || ! command -v ffmpeg >/dev/null 2>&1; then
-    DEPLOY_REASON="Missing cloudflared or ffmpeg binary in PATH"
+  if ! command -v cloudflared >/dev/null 2>&1 || ! command -v ffmpeg >/dev/null 2>&1 || ! command -v g++ >/dev/null 2>&1; then
+    DEPLOY_REASON="Missing cloudflared, ffmpeg, or g++ binary in PATH"
     return 1
   fi
 
@@ -215,7 +215,7 @@ else
 
 # 2. Ensure required OS packages are installed
 NEED_APT=0
-for bin in git curl ffmpeg; do
+for bin in git curl ffmpeg g++; do
   if ! command -v "$bin" >/dev/null 2>&1; then
     NEED_APT=1
   fi
@@ -230,7 +230,7 @@ if [[ "$NEED_APT" -eq 1 ]]; then
   log "Installing missing OS packages..."
   apt-get update -qq
   apt-get install -y -qq --no-install-recommends \
-    git curl ca-certificates ffmpeg libportaudio2 libgl1 libglib2.0-0
+    git curl ca-certificates ffmpeg g++ libportaudio2 libgl1 libglib2.0-0
   rm -rf /var/lib/apt/lists/*
 fi
 
