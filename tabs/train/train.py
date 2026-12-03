@@ -1121,7 +1121,7 @@ def train_tab():
             batch_size = gr.Slider(
                 1,
                 64,
-                12,
+                8,
                 step=1,
                 label=i18n("Batch Size"),
                 info=i18n(
@@ -1155,7 +1155,7 @@ def train_tab():
                 "Pre-calculated using the exact bucket sampler from filelist.txt (or sliced_audios before feature extraction)."
             ),
             value=estimate_training_steps(
-                "my-project", 12, 500, "40000", str(get_number_of_gpus())
+                "my-project", 8, 500, "40000", str(get_number_of_gpus())
             ),
             interactive=False,
         )
@@ -1275,9 +1275,9 @@ def train_tab():
                         multiscale_mel_loss = gr.Checkbox(
                             label=i18n("Multi-Scale Mel Loss"),
                             info=i18n(
-                                "Recommended for RefineGAN; may destabilize HiFi-GAN pretrained models."
+                                "Auto-enabled for RefineGAN / RefineGAN (Legacy); disabled by default for HiFi-GAN. You can still toggle it manually."
                             ),
-                            value=True,
+                            value=False,
                             interactive=True,
                         )
                         use_cosine_lr = gr.Checkbox(
@@ -1299,9 +1299,9 @@ def train_tab():
                         warmup_epochs = gr.Number(
                             label=i18n("Warmup Epochs"),
                             info=i18n(
-                                "Linear warmup epochs when Cosine LR is enabled (2-6 recommended for pretrained fine-tuning)."
+                                "Linear warmup epochs when Cosine LR is enabled (1-3 recommended for pretrained fine-tuning)."
                             ),
-                            value=6,
+                            value=2,
                             precision=0,
                             minimum=0,
                             interactive=True,
@@ -1334,7 +1334,7 @@ def train_tab():
                         ema_decay = gr.Slider(
                             0.9,
                             0.9999,
-                            value=0.995,
+                            value=0.99,
                             step=0.0001,
                             label=i18n("EMA Decay"),
                             interactive=True,
@@ -1387,9 +1387,9 @@ def train_tab():
                         mrd_warmup_epochs = gr.Number(
                             label=i18n("Hybrid MRD Warmup Epochs"),
                             info=i18n(
-                                "Epochs to ramp up hybrid MRD generator loss weight from 0 to 1."
+                                "First half is pure D-only burn-in; second half ramps MRD generator weights to their capped target."
                             ),
-                            value=8,
+                            value=16,
                             precision=0,
                             minimum=0,
                             interactive=True,
@@ -1560,10 +1560,11 @@ def train_tab():
                     }, {"interactive": False, "__type__": "update", "value": "HiFi-GAN"}
 
             def toggle_vocoder(vocoder, current_sr):
+                use_multiscale = vocoder in ("RefineGAN", "RefineGAN (Legacy)")
                 if vocoder == "HiFi-GAN":
                     choices = ["32000", "40000", "48000"]
                     value = current_sr if current_sr in choices else "40000"
-                    return {
+                    sr_update = {
                         "choices": choices,
                         "__type__": "update",
                         "value": value,
@@ -1571,11 +1572,12 @@ def train_tab():
                 else:
                     choices = ["24000", "32000", "40000", "48000"]
                     value = current_sr if current_sr in choices else "32000"
-                    return {
+                    sr_update = {
                         "choices": choices,
                         "__type__": "update",
                         "value": value,
                     }
+                return sr_update, gr.update(value=use_multiscale)
 
             architecture.change(
                 fn=toggle_architecture,
@@ -1585,7 +1587,7 @@ def train_tab():
             vocoder.change(
                 fn=toggle_vocoder,
                 inputs=[vocoder, sampling_rate],
-                outputs=[sampling_rate],
+                outputs=[sampling_rate, multiscale_mel_loss],
             )
             refresh_click = refresh.click(
                 fn=refresh_models_and_datasets,

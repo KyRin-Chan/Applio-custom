@@ -74,7 +74,12 @@ def load_checkpoint(checkpoint_path, model, optimizer=None, load_opt=1, ema=None
         model.load_state_dict(new_state_dict, strict=False)
 
     if optimizer and load_opt == 1:
-        optimizer.load_state_dict(checkpoint_dict.get("optimizer", {}))
+        try:
+            optimizer.load_state_dict(checkpoint_dict.get("optimizer", {}))
+        except ValueError as e:
+            print(
+                f"Warning: Could not restore optimizer state from '{checkpoint_path}' ({e}); reinitializing optimizer state."
+            )
 
     if ema is not None:
         if "ema" in checkpoint_dict:

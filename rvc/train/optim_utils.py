@@ -72,10 +72,33 @@ def build_optimizers(
         eps=eps,
         use_fused=use_fused,
     )
+
+    raw_d = _unwrap_model(net_d)
+    d_base_lr = learning_rate * d_lr_coeff
+    if (
+        getattr(raw_d, "num_base_discriminators", 0) == 9
+        and getattr(raw_d, "num_mrd_discriminators", 0) > 0
+        and hasattr(raw_d, "discriminators")
+    ):
+        mrd_params = [
+            p for disc in raw_d.discriminators[9:] for p in disc.parameters()
+        ]
+        mrd_param_ids = {id(p) for p in mrd_params}
+        base_params = [p for p in raw_d.parameters() if id(p) not in mrd_param_ids]
+        d_param_groups = [
+            {"params": base_params, "lr": d_base_lr},
+            {
+                "params": mrd_params,
+                "lr": learning_rate * max(1.0, float(d_lr_coeff)),
+            },
+        ]
+    else:
+        d_param_groups = list(net_d.parameters())
+
     optim_d = _instantiate_optimizer(
         optim_cls,
-        list(net_d.parameters()),
-        lr=learning_rate * d_lr_coeff,
+        d_param_groups,
+        lr=d_base_lr,
         betas=betas_tuple,
         eps=eps,
         use_fused=use_fused,
@@ -99,18 +122,20 @@ def _build_single_scheduler(
             optimizer, gamma=lr_decay, last_epoch=epoch_str - 2
         )
 
+    is_seq_base_lr = isinstance(base_lr, (list, tuple))
     # Reset initial_lr and lr to base_lr so replaying completed_epochs on resume
     # matches continuous training instead of decaying an already-decayed LR twice.
-    for group in optimizer.param_groups:
-        target_lr = float(base_lr) if base_lr is not None else float(group["lr"])
+    for i, group in enumerate(optimizer.param_groups):
+        if is_seq_base_lr and len(base_lr) == len(optimizer.param_groups):
+            target_lr = float(base_lr[i])
+        elif base_lr is not None and not is_seq_base_lr:
+            target_lr = float(base_lr)
+        else:
+            target_lr = float(group["lr"])
         group["initial_lr"] = target_lr
         group["lr"] = target_lr
 
-    ref_lr = (
-        float(base_lr)
-        if base_lr is not None
-        else float(optimizer.param_groups[0]["initial_lr"])
-    )
+    ref_lr = min(float(g["initial_lr"]) for g in optimizer.param_groups)
     eta_min = min(float(eta_min), ref_lr)
 
     total_epoch = max(1, int(total_epoch))
@@ -124,7 +149,7 @@ def _build_single_scheduler(
     if warmup_epochs > 0 and warmup_epochs < total_epoch:
         warmup = torch.optim.lr_scheduler.LinearLR(
             optimizer,
-            start_factor=0.25,
+            start_factor=0.5,
             end_factor=1.0,
             total_iters=warmup_epochs,
         )
@@ -175,7 +200,12 @@ def build_schedulers(
     """Create LR schedulers for Generator and Discriminator."""
     eta_min_g = float(eta_min)
     if base_lr_g is not None and base_lr_d is not None and float(base_lr_g) > 0:
-        eta_min_d = eta_min_g * (float(base_lr_d) / float(base_lr_g))
+        ref_base_lr_d = (
+            float(min(base_lr_d))
+            if isinstance(base_lr_d, (list, tuple))
+            else float(base_lr_d)
+        )
+        eta_min_d = eta_min_g * (ref_base_lr_d / float(base_lr_g))
     else:
         eta_min_d = eta_min_g
 
@@ -207,8 +237,9 @@ def build_schedulers(
 class ModelEMA:
     """Exponential Moving Average of Generator parameters in FP32."""
 
-    def __init__(self, model, decay=0.995):
+    def __init__(self, model, decay=0.99, start_steps=200):
         self.decay = float(decay)
+        self.start_steps = max(0, int(start_steps))
         self.updates = 0
         self.shadow = {}
         self._param_keys = set()
@@ -228,8 +259,11 @@ class ModelEMA:
             for k, v in raw_model.state_dict().items()
         }
 
-    def update(self, model):
+    def update(self, model, step=None):
         """Update shadow weights after an optimizer step."""
+        if step is not None and self.updates == 0 and int(step) < self.start_steps:
+            self.reset_from_model(model)
+            return
         self.updates += 1
         d = min(self.decay, (1.0 + self.updates) / (10.0 + self.updates))
         raw_model = _unwrap_model(model)
@@ -277,6 +311,7 @@ class ModelEMA:
     def state_dict(self):
         return {
             "decay": self.decay,
+            "start_steps": self.start_steps,
             "updates": self.updates,
             "shadow": {k: v.detach().to("cpu", copy=True) for k, v in self.shadow.items()},
         }
@@ -285,6 +320,7 @@ class ModelEMA:
         if not state:
             return
         self.decay = float(state.get("decay", self.decay))
+        self.start_steps = max(0, int(state.get("start_steps", self.start_steps)))
         self.updates = int(state.get("updates", 0))
         loaded_shadow = state.get("shadow", {})
         for k, target in self.shadow.items():

@@ -513,21 +513,22 @@ def run_train_script(
     vocoder: str = "HiFi-GAN",
     checkpointing: bool = False,
     shutdown_check: bool = False,
-    multiscale_mel_loss: bool = True,
+    multiscale_mel_loss: bool = None,
     use_cosine_lr: bool = True,
-    warmup_epochs: int = 6,
+    warmup_epochs: int = 2,
     cosine_eta_min: float = 1e-5,
     use_ema: bool = True,
-    ema_decay: float = 0.995,
+    ema_decay: float = 0.99,
     d_lr_coeff: float = 0.8,
     g_lr_coeff: float = 1.0,
     optimizer: str = "AdamW",
     grad_clip_g: float = 0.0,
     grad_clip_d: float = 0.0,
     use_mrd_hybrid: bool = True,
-    mrd_warmup_epochs: int = 8,
+    mrd_warmup_epochs: int = 16,
     torch_compile: bool = False,
     auto_scale_lr: bool = True,
+    mrd_weight: float = 0.25,
 ):
     if pretrained:
         if not custom_pretrained:
@@ -547,6 +548,12 @@ def run_train_script(
                 )
     else:
         pg, pd = "", ""
+
+    effective_multiscale_mel = (
+        vocoder in ("RefineGAN", "RefineGAN (Legacy)")
+        if multiscale_mel_loss is None
+        else multiscale_mel_loss
+    )
 
     train_script_path = os.path.join(
         current_script_directory, "rvc", "train", "train.py"
@@ -572,7 +579,7 @@ def run_train_script(
                 vocoder,
                 checkpointing,
                 "--multiscale-mel-loss",
-                multiscale_mel_loss,
+                effective_multiscale_mel,
                 "--use-cosine-lr",
                 use_cosine_lr,
                 "--warmup-epochs",
@@ -597,6 +604,8 @@ def run_train_script(
                 use_mrd_hybrid,
                 "--mrd-warmup-epochs",
                 int(mrd_warmup_epochs),
+                "--mrd-weight",
+                mrd_weight,
                 "--torch-compile",
                 torch_compile,
                 "--auto-scale-lr",
@@ -1183,7 +1192,7 @@ def extract(**kwargs):
     help="Training sampling rate.",
 )
 @click.option(
-    "--batch-size", type=click.IntRange(1, 64), default=12, help="Training batch size."
+    "--batch-size", type=click.IntRange(1, 64), default=8, help="Training batch size."
 )
 @click.option("--gpu", type=str, default="0", help="GPU device to use.")
 @click.option(
@@ -1222,8 +1231,8 @@ def extract(**kwargs):
 )
 @click.option(
     "--multiscale-mel-loss/--no-multiscale-mel-loss",
-    default=True,
-    help="Enable Multi-Scale Mel Spectrogram loss.",
+    default=None,
+    help="Enable Multi-Scale Mel Spectrogram loss (defaults to enabled for RefineGAN, disabled for HiFi-GAN).",
 )
 @click.option(
     "--use-cosine-lr/--no-cosine-lr",
@@ -1233,7 +1242,7 @@ def extract(**kwargs):
 @click.option(
     "--warmup-epochs",
     type=int,
-    default=6,
+    default=2,
     help="Linear warmup epochs when Cosine LR is enabled.",
 )
 @click.option(
@@ -1250,7 +1259,7 @@ def extract(**kwargs):
 @click.option(
     "--ema-decay",
     type=float,
-    default=0.995,
+    default=0.99,
     help="Decay factor for Generator EMA.",
 )
 @click.option(
@@ -1291,8 +1300,14 @@ def extract(**kwargs):
 @click.option(
     "--mrd-warmup-epochs",
     type=int,
-    default=8,
-    help="Epochs to ramp up hybrid MRD generator loss weight from 0 to 1.",
+    default=16,
+    help="Total burn-in + ramp epochs for hybrid MRD generator weights.",
+)
+@click.option(
+    "--mrd-weight",
+    type=float,
+    default=0.25,
+    help="Target feature-matching weight cap for hybrid MRD heads.",
 )
 @click.option(
     "--torch-compile/--no-torch-compile",
@@ -1339,6 +1354,7 @@ def train(**kwargs):
         mrd_warmup_epochs=kwargs["mrd_warmup_epochs"],
         torch_compile=kwargs["torch_compile"],
         auto_scale_lr=kwargs["auto_scale_lr"],
+        mrd_weight=kwargs["mrd_weight"],
     )
     click.echo(result)
 

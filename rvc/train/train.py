@@ -91,12 +91,12 @@ checkpointing = _strtobool(sys.argv[14])
 
 def _parse_extra_train_args(argv):
     parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--multiscale-mel-loss", type=_strtobool, default=True)
+    parser.add_argument("--multiscale-mel-loss", type=_strtobool, default=None)
     parser.add_argument("--use-cosine-lr", type=_strtobool, default=True)
-    parser.add_argument("--warmup-epochs", type=int, default=6)
+    parser.add_argument("--warmup-epochs", type=int, default=2)
     parser.add_argument("--cosine-eta-min", type=float, default=1e-5)
     parser.add_argument("--use-ema", type=_strtobool, default=True)
-    parser.add_argument("--ema-decay", type=float, default=0.995)
+    parser.add_argument("--ema-decay", type=float, default=0.99)
     parser.add_argument("--d-lr-coeff", type=float, default=0.8)
     parser.add_argument("--g-lr-coeff", type=float, default=1.0)
     parser.add_argument("--auto-scale-lr", type=_strtobool, default=True)
@@ -110,7 +110,8 @@ def _parse_extra_train_args(argv):
     parser.add_argument("--grad-clip-g", type=float, default=0.0)
     parser.add_argument("--grad-clip-d", type=float, default=0.0)
     parser.add_argument("--use-mrd-hybrid", type=_strtobool, default=True)
-    parser.add_argument("--mrd-warmup-epochs", type=int, default=8)
+    parser.add_argument("--mrd-warmup-epochs", type=int, default=16)
+    parser.add_argument("--mrd-weight", type=float, default=0.25)
     parser.add_argument("--torch-compile", type=_strtobool, default=False)
     args, unknown = parser.parse_known_args(argv)
     if unknown:
@@ -125,7 +126,10 @@ d_lr_coeff = extra_args.d_lr_coeff
 g_lr_coeff = extra_args.g_lr_coeff
 auto_scale_lr = extra_args.auto_scale_lr
 d_step_per_g_step = 1
-multiscale_mel_loss = extra_args.multiscale_mel_loss
+if extra_args.multiscale_mel_loss is None:
+    multiscale_mel_loss = vocoder in ("RefineGAN", "RefineGAN (Legacy)")
+else:
+    multiscale_mel_loss = extra_args.multiscale_mel_loss
 use_cosine_lr = extra_args.use_cosine_lr
 warmup_epochs = extra_args.warmup_epochs
 cosine_eta_min = extra_args.cosine_eta_min
@@ -140,15 +144,14 @@ grad_clip_d = (
 )
 use_mrd_hybrid = extra_args.use_mrd_hybrid
 mrd_warmup_epochs = max(0, extra_args.mrd_warmup_epochs)
+mrd_weight = max(0.0, float(extra_args.mrd_weight))
 use_torch_compile = extra_args.torch_compile
 disc_version = "v2"
 
 if vocoder == "RefineGAN":
     disc_version = "v3"
-    multiscale_mel_loss = True
 elif vocoder == "RefineGAN (Legacy)":
     disc_version = "v2"
-    multiscale_mel_loss = True
 
 
 def detect_disc_version(state_dict: dict, default: str) -> str:
@@ -644,16 +647,6 @@ def run(
     effective_lr_g = scaled_learning_rate * g_lr_coeff
     effective_lr_d = scaled_learning_rate * d_lr_coeff
 
-    if rank == 0:
-        print(
-            f"Optimizer: {optimizer_name} (g_lr_coeff={g_lr_coeff}, d_lr_coeff={d_lr_coeff}) | "
-            f"auto_scale_lr={auto_scale_lr} (scale={lr_scale:.3f}, lr_g={effective_lr_g:.2e}, lr_d={effective_lr_d:.2e}) | "
-            f"Scheduler: {'CosineAnnealingLR' if use_cosine_lr else 'ExponentialLR'} "
-            f"(warmup_epochs={warmup_epochs}, eta_min={cosine_eta_min}) | "
-            f"EMA: {use_ema} (decay={ema_decay}) | "
-            f"grad_clip_g: {grad_clip_g}, grad_clip_d: {grad_clip_d}"
-        )
-
     optim_g, optim_d = build_optimizers(
         net_g,
         net_d,
@@ -666,6 +659,20 @@ def run(
         train_dtype=train_dtype,
         use_fused=(device.type == "cuda" and not is_amd),
     )
+    base_lrs_d = [group["lr"] for group in optim_d.param_groups]
+
+    if rank == 0:
+        mrd_lr_str = (
+            f", lr_d_mrd={base_lrs_d[1]:.2e}" if len(base_lrs_d) > 1 else ""
+        )
+        print(
+            f"Optimizer: {optimizer_name} (g_lr_coeff={g_lr_coeff}, d_lr_coeff={d_lr_coeff}) | "
+            f"auto_scale_lr={auto_scale_lr} (scale={lr_scale:.3f}, lr_g={effective_lr_g:.2e}, lr_d={effective_lr_d:.2e}{mrd_lr_str}) | "
+            f"Scheduler: {'CosineAnnealingLR' if use_cosine_lr else 'ExponentialLR'} "
+            f"(warmup_epochs={warmup_epochs}, eta_min={cosine_eta_min}) | "
+            f"EMA: {use_ema} (decay={ema_decay}, start_steps=200) | "
+            f"grad_clip_g: {grad_clip_g}, grad_clip_d: {grad_clip_d}"
+        )
     if multiscale_mel_loss:
         fn_mel_loss = MultiScaleMelSpectrogramLoss(sample_rate=config.data.sample_rate)
         print("Using Multi-Scale Mel loss function")
@@ -678,7 +685,11 @@ def run(
         net_g = DDP(net_g, device_ids=[device_id])
         net_d = DDP(net_d, device_ids=[device_id])
 
-    ema_g = ModelEMA(net_g, decay=ema_decay) if (use_ema and rank == 0) else None
+    ema_g = (
+        ModelEMA(net_g, decay=ema_decay, start_steps=200)
+        if (use_ema and rank == 0)
+        else None
+    )
 
     if rank == 0 and train_dtype == torch.bfloat16:
         print("Using BFloat16 for training.")
@@ -767,7 +778,7 @@ def run(
                 sys.exit(1)
 
         if ema_g is not None:
-            ema_g = ModelEMA(net_g, decay=ema_decay)
+            ema_g = ModelEMA(net_g, decay=ema_decay, start_steps=200)
 
     if use_torch_compile:
         if device.type == "cuda" and not is_amd and hasattr(net_d, "compile"):
@@ -819,7 +830,7 @@ def run(
         warmup_epochs=warmup_epochs,
         eta_min=cosine_eta_min,
         base_lr_g=effective_lr_g,
-        base_lr_d=effective_lr_d,
+        base_lr_d=base_lrs_d,
         optimizer_name=optimizer_name,
     )
 
@@ -954,18 +965,32 @@ def train_and_evaluate(
     net_d.train()
 
     if disc_version_name == "v2_mrd":
-        mrd_scale = (
-            1.0
-            if mrd_warmup_epochs <= 0
-            else min(1.0, max(0.0, (epoch - 1) / float(mrd_warmup_epochs)))
-        )
-        g_disc_weights = [1.0] * 9 + [mrd_scale] * 3
-        if rank == 0 and mrd_scale < 1.0:
+        if mrd_warmup_epochs <= 0:
+            mrd_progress = 1.0
+            mrd_phase = "active"
+        else:
+            burnin_epochs = mrd_warmup_epochs // 2 if mrd_warmup_epochs >= 2 else 0
+            ramp_epochs = max(1, mrd_warmup_epochs - burnin_epochs)
+            if epoch <= burnin_epochs:
+                mrd_progress = 0.0
+                mrd_phase = "burn-in (D-only)"
+            else:
+                mrd_progress = min(
+                    1.0, (epoch - burnin_epochs) / float(ramp_epochs)
+                )
+                mrd_phase = "ramp" if mrd_progress < 1.0 else "active"
+        mrd_fm_w = mrd_weight * mrd_progress
+        mrd_adv_w = min(1.0, mrd_weight * 1.5) * mrd_progress
+        g_fm_weights = [1.0] * 9 + [mrd_fm_w] * 3
+        g_adv_weights = [1.0] * 9 + [mrd_adv_w] * 3
+        if rank == 0 and (mrd_progress < 1.0 or epoch == mrd_warmup_epochs):
             print(
-                f"Hybrid MRD warmup: epoch={epoch}, mrd_g_weight={mrd_scale:.2f}"
+                f"Hybrid MRD {mrd_phase}: epoch={epoch}/{mrd_warmup_epochs}, "
+                f"mrd_fm_w={mrd_fm_w:.3f}, mrd_adv_w={mrd_adv_w:.3f}"
             )
     else:
-        g_disc_weights = None
+        g_fm_weights = None
+        g_adv_weights = None
 
     use_amp = device.type == "cuda" and (
         train_dtype == torch.bfloat16 or train_dtype == torch.float16
@@ -1098,8 +1123,8 @@ def train_and_evaluate(
                 )
                 loss_mel = fn_mel_loss(wave_mel, y_hat_mel) * config.train.c_mel
             loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask) * config.train.c_kl
-            loss_fm = feature_loss(fmap_r, fmap_g, weights=g_disc_weights)
-            loss_gen, _ = generator_loss(y_d_hat_g, weights=g_disc_weights)
+            loss_fm = feature_loss(fmap_r, fmap_g, weights=g_fm_weights)
+            loss_gen, _ = generator_loss(y_d_hat_g, weights=g_adv_weights)
             loss_gen_all = loss_gen + loss_fm + loss_mel + loss_kl
 
             optim_g.zero_grad(set_to_none=True)
@@ -1128,7 +1153,7 @@ def train_and_evaluate(
                 optim_g.step()
 
             if ema_g is not None and g_step_applied:
-                ema_g.update(net_g)
+                ema_g.update(net_g, step=global_step + 1)
 
             net_d.requires_grad_(True)
 
