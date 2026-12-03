@@ -1299,9 +1299,9 @@ def train_tab():
                         warmup_epochs = gr.Number(
                             label=i18n("Warmup Epochs"),
                             info=i18n(
-                                "Linear warmup epochs when Cosine LR is enabled (0-2 recommended for pretrained fine-tuning)."
+                                "Linear warmup epochs when Cosine LR is enabled (2-6 recommended for pretrained fine-tuning)."
                             ),
-                            value=2,
+                            value=6,
                             precision=0,
                             minimum=0,
                             interactive=True,
@@ -1389,7 +1389,7 @@ def train_tab():
                             info=i18n(
                                 "Epochs to ramp up hybrid MRD generator loss weight from 0 to 1."
                             ),
-                            value=2,
+                            value=8,
                             precision=0,
                             minimum=0,
                             interactive=True,

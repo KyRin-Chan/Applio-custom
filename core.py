@@ -515,7 +515,7 @@ def run_train_script(
     shutdown_check: bool = False,
     multiscale_mel_loss: bool = True,
     use_cosine_lr: bool = True,
-    warmup_epochs: int = 2,
+    warmup_epochs: int = 6,
     cosine_eta_min: float = 1e-5,
     use_ema: bool = True,
     ema_decay: float = 0.995,
@@ -525,7 +525,7 @@ def run_train_script(
     grad_clip_g: float = 0.0,
     grad_clip_d: float = 0.0,
     use_mrd_hybrid: bool = True,
-    mrd_warmup_epochs: int = 2,
+    mrd_warmup_epochs: int = 8,
     torch_compile: bool = False,
     auto_scale_lr: bool = True,
 ):
@@ -1233,7 +1233,7 @@ def extract(**kwargs):
 @click.option(
     "--warmup-epochs",
     type=int,
-    default=2,
+    default=6,
     help="Linear warmup epochs when Cosine LR is enabled.",
 )
 @click.option(
@@ -1291,7 +1291,7 @@ def extract(**kwargs):
 @click.option(
     "--mrd-warmup-epochs",
     type=int,
-    default=2,
+    default=8,
     help="Epochs to ramp up hybrid MRD generator loss weight from 0 to 1.",
 )
 @click.option(
