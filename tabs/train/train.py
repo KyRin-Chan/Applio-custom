@@ -1311,7 +1311,7 @@ def train_tab():
                             info=i18n(
                                 "Minimum learning rate floor for Cosine Annealing LR."
                             ),
-                            value=2e-5,
+                            value=1e-5,
                             minimum=0.0,
                             interactive=True,
                         )

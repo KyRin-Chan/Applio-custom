@@ -90,7 +90,7 @@ def _build_single_scheduler(
     lr_decay,
     use_cosine_lr=True,
     warmup_epochs=0,
-    eta_min=2e-5,
+    eta_min=1e-5,
     base_lr=None,
     optimizer_name="AdamW",
 ):
@@ -167,7 +167,7 @@ def build_schedulers(
     lr_decay,
     use_cosine_lr=True,
     warmup_epochs=0,
-    eta_min=2e-5,
+    eta_min=1e-5,
     base_lr_g=None,
     base_lr_d=None,
     optimizer_name="AdamW",

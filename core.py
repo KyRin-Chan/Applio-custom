@@ -516,7 +516,7 @@ def run_train_script(
     multiscale_mel_loss: bool = True,
     use_cosine_lr: bool = True,
     warmup_epochs: int = 2,
-    cosine_eta_min: float = 2e-5,
+    cosine_eta_min: float = 1e-5,
     use_ema: bool = True,
     ema_decay: float = 0.995,
     d_lr_coeff: float = 0.8,
@@ -1239,7 +1239,7 @@ def extract(**kwargs):
 @click.option(
     "--cosine-eta-min",
     type=float,
-    default=2e-5,
+    default=1e-5,
     help="Minimum learning rate for Cosine Annealing LR.",
 )
 @click.option(

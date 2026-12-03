@@ -94,7 +94,7 @@ def _parse_extra_train_args(argv):
     parser.add_argument("--multiscale-mel-loss", type=_strtobool, default=True)
     parser.add_argument("--use-cosine-lr", type=_strtobool, default=True)
     parser.add_argument("--warmup-epochs", type=int, default=2)
-    parser.add_argument("--cosine-eta-min", type=float, default=2e-5)
+    parser.add_argument("--cosine-eta-min", type=float, default=1e-5)
     parser.add_argument("--use-ema", type=_strtobool, default=True)
     parser.add_argument("--ema-decay", type=float, default=0.995)
     parser.add_argument("--d-lr-coeff", type=float, default=0.8)
