@@ -1192,7 +1192,7 @@ def extract(**kwargs):
     help="Training sampling rate.",
 )
 @click.option(
-    "--batch-size", type=click.IntRange(1, 64), default=8, help="Training batch size."
+    "--batch-size", type=click.IntRange(1, 64), default=12, help="Training batch size."
 )
 @click.option("--gpu", type=str, default="0", help="GPU device to use.")
 @click.option(

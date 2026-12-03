@@ -1121,7 +1121,7 @@ def train_tab():
             batch_size = gr.Slider(
                 1,
                 64,
-                8,
+                12,
                 step=1,
                 label=i18n("Batch Size"),
                 info=i18n(
@@ -1155,7 +1155,7 @@ def train_tab():
                 "Pre-calculated using the exact bucket sampler from filelist.txt (or sliced_audios before feature extraction)."
             ),
             value=estimate_training_steps(
-                "my-project", 8, 500, "40000", str(get_number_of_gpus())
+                "my-project", 12, 500, "40000", str(get_number_of_gpus())
             ),
             interactive=False,
         )
