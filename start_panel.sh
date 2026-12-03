@@ -3,6 +3,7 @@ set -euo pipefail
 
 # ==============================================================================
 # Personal Cloud GPU On-start Script for Applio-custom
+# - Auto-detects already-deployed environments for fast container stop/start
 # - Global uv install (/usr/local/bin)
 # - Reuses container PyTorch/CUDA (--system-site-packages) with auto fallback
 #   to standalone Python 3.12 + CUDA wheel (cu128 / cu126 / cu121)
@@ -13,6 +14,7 @@ set -euo pipefail
 
 export DEBIAN_FRONTEND="${DEBIAN_FRONTEND:-noninteractive}"
 export UV_LINK_MODE="${UV_LINK_MODE:-copy}"
+export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
 
 APPLIO_REPO="${APPLIO_REPO:-https://github.com/KyRin-Chan/Applio-custom.git}"
 APPLIO_BRANCH="${APPLIO_BRANCH:-main}"
@@ -25,6 +27,7 @@ USE_SYSTEM_TORCH="${USE_SYSTEM_TORCH:-auto}"
 TORCH_CUDA_TAG="${TORCH_CUDA_TAG:-auto}"
 PRE_DOWNLOAD_HPA_RMVPE="${PRE_DOWNLOAD_HPA_RMVPE:-1}"
 PRE_DOWNLOAD_HIFIGAN="${PRE_DOWNLOAD_HIFIGAN:-1}"
+AUTO_UPDATE_REPO="${AUTO_UPDATE_REPO:-0}"
 FORCE_REINSTALL="${FORCE_REINSTALL:-0}"
 
 ACCESS_INFO_FILE="${ACCESS_INFO_FILE:-/workspace/access_info.txt}"
@@ -32,6 +35,10 @@ APPLIO_LOG="${APPLIO_LOG:-/workspace/applio.log}"
 CF_LOG="${CF_LOG:-/workspace/cloudflared.log}"
 APPLIO_PID_FILE="${APPLIO_PID_FILE:-/workspace/applio.pid}"
 CF_PID_FILE="${CF_PID_FILE:-/workspace/cloudflared.pid}"
+
+VENV_PY="$APPLIO_DIR/.venv/bin/python"
+DEPLOY_MARKER="$APPLIO_DIR/.venv/.deploy_ready"
+SMOKE_IMPORTS="import torch, torchaudio, onnxruntime, gradio, faiss, librosa, soundfile, transformers"
 
 log() {
   printf '[start_panel] %s\n' "$*"
@@ -51,6 +58,138 @@ stop_pid_file() {
   fi
 }
 
+compute_req_hash() {
+  local req_stream=""
+  if [[ -f "$APPLIO_DIR/requirements-engine.txt" ]]; then
+    req_stream="$(cat "$APPLIO_DIR/requirements-engine.txt")"$'\n'
+  fi
+  if [[ -f "$APPLIO_DIR/requirements.txt" ]]; then
+    req_stream="${req_stream}$(cat "$APPLIO_DIR/requirements.txt")"
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s' "$req_stream" | sha256sum | awk '{print $1}'
+  elif command -v md5sum >/dev/null 2>&1; then
+    printf '%s' "$req_stream" | md5sum | awk '{print $1}'
+  else
+    printf '%s' "$req_stream" | cksum | awk '{print $1 "-" $2}'
+  fi
+}
+
+run_smoke_test() {
+  "$VENV_PY" -c "
+$SMOKE_IMPORTS
+assert torch.cuda.is_available(), 'CUDA unavailable'
+_ = torch.zeros(1, device='cuda')
+gpu_name = torch.cuda.get_device_name(0)
+print(f'[smoke_test] torch={torch.__version__}, onnxruntime={onnxruntime.__version__}, gradio={gradio.__version__}, cuda=True, gpu={gpu_name}')
+"
+}
+
+read_deploy_marker() {
+  DEPLOYED_CUDA_TAG=""
+  DEPLOYED_USE_SYSTEM_TORCH=""
+  DEPLOYED_TORCH_CUDA_TAG=""
+  DEPLOYED_PRE_DOWNLOAD_HIFIGAN=""
+  DEPLOYED_REQ_HASH=""
+  local k v
+  while IFS='=' read -r k v || [[ -n "$k" ]]; do
+    v="${v%$'\r'}"
+    case "$k" in
+      CUDA_TAG) DEPLOYED_CUDA_TAG="$v" ;;
+      USE_SYSTEM_TORCH) DEPLOYED_USE_SYSTEM_TORCH="$v" ;;
+      TORCH_CUDA_TAG) DEPLOYED_TORCH_CUDA_TAG="$v" ;;
+      PRE_DOWNLOAD_HIFIGAN) DEPLOYED_PRE_DOWNLOAD_HIFIGAN="$v" ;;
+      REQ_HASH) DEPLOYED_REQ_HASH="$v" ;;
+    esac
+  done < "$DEPLOY_MARKER"
+}
+
+write_deploy_marker() {
+  local req_hash
+  req_hash="$(compute_req_hash)"
+  {
+    printf 'CUDA_TAG=%s\n' "$CUDA_TAG"
+    printf 'USE_SYSTEM_TORCH=%s\n' "$USE_SYSTEM_TORCH"
+    printf 'TORCH_CUDA_TAG=%s\n' "$TORCH_CUDA_TAG"
+    printf 'PRE_DOWNLOAD_HIFIGAN=%s\n' "$PRE_DOWNLOAD_HIFIGAN"
+    printf 'REQ_HASH=%s\n' "$req_hash"
+  } > "$DEPLOY_MARKER"
+}
+
+update_repo_if_exists() {
+  log "Updating repository in $APPLIO_DIR (branch: $APPLIO_BRANCH)..."
+  if git -C "$APPLIO_DIR" fetch origin "$APPLIO_BRANCH" && git -C "$APPLIO_DIR" checkout "$APPLIO_BRANCH"; then
+    git -C "$APPLIO_DIR" pull --ff-only origin "$APPLIO_BRANCH" || \
+      log "Warning: git pull --ff-only skipped (local modifications present)."
+  else
+    log "Warning: git fetch/checkout failed; continuing with existing local checkout."
+  fi
+}
+
+check_existing_deployment() {
+  DEPLOY_REASON=""
+  if [[ "$FORCE_REINSTALL" == "1" ]]; then
+    DEPLOY_REASON="FORCE_REINSTALL=1 requested"
+    return 1
+  fi
+  if [[ ! -f "$DEPLOY_MARKER" ]]; then
+    DEPLOY_REASON="Deployment marker not found ($DEPLOY_MARKER)"
+    return 1
+  fi
+  if [[ ! -f "$APPLIO_DIR/app.py" || ! -x "$VENV_PY" ]]; then
+    DEPLOY_REASON="Missing app.py or venv python ($VENV_PY)"
+    return 1
+  fi
+  if ! command -v cloudflared >/dev/null 2>&1 || ! command -v ffmpeg >/dev/null 2>&1; then
+    DEPLOY_REASON="Missing cloudflared or ffmpeg binary in PATH"
+    return 1
+  fi
+
+  read_deploy_marker
+  if [[ -z "$DEPLOYED_CUDA_TAG" ]]; then
+    DEPLOY_REASON="Deployment marker missing CUDA_TAG"
+    return 1
+  fi
+  if [[ "$DEPLOYED_USE_SYSTEM_TORCH" != "$USE_SYSTEM_TORCH" ]]; then
+    DEPLOY_REASON="USE_SYSTEM_TORCH changed (${DEPLOYED_USE_SYSTEM_TORCH} -> ${USE_SYSTEM_TORCH})"
+    return 1
+  fi
+  if [[ "$DEPLOYED_TORCH_CUDA_TAG" != "$TORCH_CUDA_TAG" ]]; then
+    DEPLOY_REASON="TORCH_CUDA_TAG changed (${DEPLOYED_TORCH_CUDA_TAG} -> ${TORCH_CUDA_TAG})"
+    return 1
+  fi
+  if [[ "$PRE_DOWNLOAD_HIFIGAN" == "1" ]]; then
+    if [[ "$DEPLOYED_PRE_DOWNLOAD_HIFIGAN" != "1" || ! -s "$APPLIO_DIR/rvc/models/pretraineds/hifi-gan/f0G48k.pth" ]]; then
+      DEPLOY_REASON="HiFi-GAN pretrained model missing or not previously downloaded"
+      return 1
+    fi
+  fi
+  if [[ ! -s "$APPLIO_DIR/rvc/models/predictors/rmvpe.pt" || ! -s "$APPLIO_DIR/rvc/models/embedders/contentvec/pytorch_model.bin" ]]; then
+    DEPLOY_REASON="Core base models (rmvpe.pt / contentvec) missing"
+    return 1
+  fi
+  if [[ "$PRE_DOWNLOAD_HPA_RMVPE" == "1" && ! -s "$APPLIO_DIR/rvc/models/predictors/hpa-v4.pt" ]]; then
+    DEPLOY_REASON="hpa-v4.pt missing"
+    return 1
+  fi
+
+  local current_req_hash
+  current_req_hash="$(compute_req_hash)"
+  if [[ "$DEPLOYED_REQ_HASH" != "$current_req_hash" ]]; then
+    DEPLOY_REASON="Requirements changed since last deploy"
+    FORCE_REINSTALL=1
+    return 1
+  fi
+
+  if ! run_smoke_test; then
+    DEPLOY_REASON="Existing Python/CUDA smoke test failed"
+    return 1
+  fi
+
+  CUDA_TAG="$DEPLOYED_CUDA_TAG"
+  return 0
+}
+
 # 1. Safety guard: enforce Gradio Basic Auth when using public Quick Tunnel
 AUTH_AUTO_GENERATED=0
 if [[ -z "$CF_TUNNEL_TOKEN" && -z "$APPLIO_AUTH" ]]; then
@@ -60,6 +199,19 @@ if [[ -z "$CF_TUNNEL_TOKEN" && -z "$APPLIO_AUTH" ]]; then
   log "No CF_TUNNEL_TOKEN or APPLIO_AUTH set; generated random Gradio password."
 fi
 export APPLIO_AUTH
+
+REPO_UPDATED=0
+if [[ "$AUTO_UPDATE_REPO" == "1" && -d "$APPLIO_DIR/.git" ]]; then
+  update_repo_if_exists
+  REPO_UPDATED=1
+fi
+
+CUDA_TAG=""
+if check_existing_deployment; then
+  cd "$APPLIO_DIR"
+  log "Detected existing healthy deployment (CUDA_TAG=$CUDA_TAG); skipping setup and fast-starting..."
+else
+  log "Running full deployment check/setup (${DEPLOY_REASON})..."
 
 # 2. Ensure required OS packages are installed
 NEED_APT=0
@@ -83,7 +235,6 @@ if [[ "$NEED_APT" -eq 1 ]]; then
 fi
 
 # 3. Ensure uv is installed globally in /usr/local/bin
-export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
 if ! command -v uv >/dev/null 2>&1; then
   log "Installing uv globally to /usr/local/bin..."
   UV_INSTALL_DIR="/usr/local/bin" UV_UNMANAGED_INSTALL="/usr/local/bin" \
@@ -104,12 +255,8 @@ fi
 # 5. Clone or safely update Applio-custom repository
 mkdir -p "$(dirname "$APPLIO_DIR")"
 if [[ -d "$APPLIO_DIR/.git" ]]; then
-  log "Updating repository in $APPLIO_DIR (branch: $APPLIO_BRANCH)..."
-  if git -C "$APPLIO_DIR" fetch origin "$APPLIO_BRANCH" && git -C "$APPLIO_DIR" checkout "$APPLIO_BRANCH"; then
-    git -C "$APPLIO_DIR" pull --ff-only origin "$APPLIO_BRANCH" || \
-      log "Warning: git pull --ff-only skipped (local modifications present)."
-  else
-    log "Warning: git fetch/checkout failed; continuing with existing local checkout."
+  if [[ "$REPO_UPDATED" -eq 0 ]]; then
+    update_repo_if_exists
   fi
 else
   log "Cloning $APPLIO_REPO ($APPLIO_BRANCH) into $APPLIO_DIR..."
@@ -206,8 +353,6 @@ detect_cuda_tag() {
   fi
 }
 
-VENV_PY="$APPLIO_DIR/.venv/bin/python"
-SMOKE_IMPORTS="import torch, torchaudio, onnxruntime, gradio, faiss, librosa, soundfile, transformers"
 USING_SYSTEM_TORCH=0
 SYS_PY=""
 SYS_PROBE=""
@@ -363,12 +508,7 @@ fi
 
 # 9. Pre-launch Python & CUDA smoke test
 log "Running pre-launch Python & CUDA smoke test..."
-"$VENV_PY" -c "
-$SMOKE_IMPORTS
-cuda_ok = torch.cuda.is_available()
-gpu_name = torch.cuda.get_device_name(0) if cuda_ok else 'None'
-print(f'[smoke_test] torch={torch.__version__}, onnxruntime={onnxruntime.__version__}, gradio={gradio.__version__}, cuda={cuda_ok}, gpu={gpu_name}')
-"
+run_smoke_test
 
 # 10. Download Applio base models & prerequisites
 PREREQ_ARGS=("--models")
@@ -387,6 +527,10 @@ if [[ "$PRE_DOWNLOAD_HPA_RMVPE" == "1" ]]; then
   else
     log "hpa-v4.pt already present, skipping download."
   fi
+fi
+
+write_deploy_marker
+log "Deployment state saved to $DEPLOY_MARKER."
 fi
 
 # 11. Restart Applio WebUI and Cloudflare Tunnel safely (self-kill protected)
