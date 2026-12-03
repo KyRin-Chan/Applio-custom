@@ -40,7 +40,12 @@ from rvc.train.mel_processing import (
     mel_spectrogram_torch,
     spec_to_mel_torch,
 )
-from rvc.train.optim_utils import ModelEMA, build_optimizers, build_schedulers
+from rvc.train.optim_utils import (
+    ModelEMA,
+    build_optimizers,
+    build_schedulers,
+    compute_batch_lr_scale,
+)
 from rvc.train.utils import (
     AsyncTrainIO,
     HParams,
@@ -86,7 +91,7 @@ checkpointing = _strtobool(sys.argv[14])
 
 def _parse_extra_train_args(argv):
     parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--multiscale-mel-loss", type=_strtobool, default=False)
+    parser.add_argument("--multiscale-mel-loss", type=_strtobool, default=True)
     parser.add_argument("--use-cosine-lr", type=_strtobool, default=True)
     parser.add_argument("--warmup-epochs", type=int, default=2)
     parser.add_argument("--cosine-eta-min", type=float, default=2e-5)
@@ -94,6 +99,7 @@ def _parse_extra_train_args(argv):
     parser.add_argument("--ema-decay", type=float, default=0.995)
     parser.add_argument("--d-lr-coeff", type=float, default=0.8)
     parser.add_argument("--g-lr-coeff", type=float, default=1.0)
+    parser.add_argument("--auto-scale-lr", type=_strtobool, default=True)
     parser.add_argument(
         "--optimizer",
         type=str,
@@ -103,7 +109,7 @@ def _parse_extra_train_args(argv):
     parser.add_argument("--grad-clip", type=float, default=0.0)
     parser.add_argument("--grad-clip-g", type=float, default=0.0)
     parser.add_argument("--grad-clip-d", type=float, default=0.0)
-    parser.add_argument("--use-mrd-hybrid", type=_strtobool, default=False)
+    parser.add_argument("--use-mrd-hybrid", type=_strtobool, default=True)
     parser.add_argument("--mrd-warmup-epochs", type=int, default=2)
     parser.add_argument("--torch-compile", type=_strtobool, default=False)
     args, unknown = parser.parse_known_args(argv)
@@ -117,6 +123,7 @@ extra_args = _parse_extra_train_args(sys.argv[15:])
 randomized = True
 d_lr_coeff = extra_args.d_lr_coeff
 g_lr_coeff = extra_args.g_lr_coeff
+auto_scale_lr = extra_args.auto_scale_lr
 d_step_per_g_step = 1
 multiscale_mel_loss = extra_args.multiscale_mel_loss
 use_cosine_lr = extra_args.use_cosine_lr
@@ -630,9 +637,17 @@ def run(
         net_g = net_g.to(device)
         net_d = net_d.to(device)
 
+    lr_scale = (
+        compute_batch_lr_scale(batch_size, n_gpus) if auto_scale_lr else 1.0
+    )
+    scaled_learning_rate = config.train.learning_rate * lr_scale
+    effective_lr_g = scaled_learning_rate * g_lr_coeff
+    effective_lr_d = scaled_learning_rate * d_lr_coeff
+
     if rank == 0:
         print(
             f"Optimizer: {optimizer_name} (g_lr_coeff={g_lr_coeff}, d_lr_coeff={d_lr_coeff}) | "
+            f"auto_scale_lr={auto_scale_lr} (scale={lr_scale:.3f}, lr_g={effective_lr_g:.2e}, lr_d={effective_lr_d:.2e}) | "
             f"Scheduler: {'CosineAnnealingLR' if use_cosine_lr else 'ExponentialLR'} "
             f"(warmup_epochs={warmup_epochs}, eta_min={cosine_eta_min}) | "
             f"EMA: {use_ema} (decay={ema_decay}) | "
@@ -643,7 +658,7 @@ def run(
         net_g,
         net_d,
         optimizer_name=optimizer_name,
-        learning_rate=config.train.learning_rate,
+        learning_rate=scaled_learning_rate,
         betas=config.train.betas,
         eps=config.train.eps,
         g_lr_coeff=g_lr_coeff,
@@ -803,8 +818,8 @@ def run(
         use_cosine_lr=use_cosine_lr,
         warmup_epochs=warmup_epochs,
         eta_min=cosine_eta_min,
-        base_lr_g=config.train.learning_rate * g_lr_coeff,
-        base_lr_d=config.train.learning_rate * d_lr_coeff,
+        base_lr_g=effective_lr_g,
+        base_lr_d=effective_lr_d,
         optimizer_name=optimizer_name,
     )
 

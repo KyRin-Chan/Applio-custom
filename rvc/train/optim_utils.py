@@ -1,6 +1,20 @@
 from contextlib import contextmanager
+import math
 import warnings
 import torch
+
+
+def compute_batch_lr_scale(
+    batch_size,
+    n_gpus=1,
+    ref_batch_size=8,
+    min_scale=0.5,
+    max_scale=1.5,
+):
+    """Scale learning rate by sqrt(effective_batch_size / ref_batch_size), clamped."""
+    effective_bs = max(1, int(batch_size)) * max(1, int(n_gpus))
+    raw = math.sqrt(effective_bs / float(ref_batch_size))
+    return min(float(max_scale), max(float(min_scale), raw))
 
 
 def _unwrap_model(model):
@@ -159,6 +173,12 @@ def build_schedulers(
     optimizer_name="AdamW",
 ):
     """Create LR schedulers for Generator and Discriminator."""
+    eta_min_g = float(eta_min)
+    if base_lr_g is not None and base_lr_d is not None and float(base_lr_g) > 0:
+        eta_min_d = eta_min_g * (float(base_lr_d) / float(base_lr_g))
+    else:
+        eta_min_d = eta_min_g
+
     scheduler_g = _build_single_scheduler(
         optim_g,
         total_epoch=total_epoch,
@@ -166,7 +186,7 @@ def build_schedulers(
         lr_decay=lr_decay,
         use_cosine_lr=use_cosine_lr,
         warmup_epochs=warmup_epochs,
-        eta_min=eta_min,
+        eta_min=eta_min_g,
         base_lr=base_lr_g,
         optimizer_name=optimizer_name,
     )
@@ -177,7 +197,7 @@ def build_schedulers(
         lr_decay=lr_decay,
         use_cosine_lr=use_cosine_lr,
         warmup_epochs=warmup_epochs,
-        eta_min=eta_min,
+        eta_min=eta_min_d,
         base_lr=base_lr_d,
         optimizer_name=optimizer_name,
     )

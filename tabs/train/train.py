@@ -1,3 +1,5 @@
+import bisect
+import json
 import os
 import shutil
 import sys
@@ -595,6 +597,172 @@ def get_default_cpu_cores(total_cores=None):
     return min(max_cores, max(1, round(total * 0.2)))
 
 
+_BUCKET_BOUNDARIES = [50, 100, 200, 300, 400, 500, 600, 700, 800, 900]
+_DEFAULT_HOP_LENGTHS = {24000: 240, 32000: 320, 40000: 400, 48000: 480}
+
+
+def _parse_num_gpus(gpu_value):
+    """Parse hyphen-separated GPU indices into an active replica count."""
+    text = str(gpu_value or "").strip()
+    if not text or text == "-":
+        return 1
+    count = 0
+    for token in text.split("-"):
+        token = token.strip()
+        if not token:
+            continue
+        try:
+            int(token)
+            count += 1
+        except ValueError:
+            continue
+    return max(1, count)
+
+
+def _count_bucket_sampler_steps(lengths, batch_size, n_gpus):
+    """Mirror DistributedBucketSampler to return (included_slices, steps_per_epoch)."""
+    bucket_counts = [0] * (len(_BUCKET_BOUNDARIES) - 1)
+    min_len = _BUCKET_BOUNDARIES[0]
+    max_len = _BUCKET_BOUNDARIES[-1]
+    included = 0
+    for length in lengths:
+        if min_len < length <= max_len:
+            idx = bisect.bisect_left(_BUCKET_BOUNDARIES, length) - 1
+            bucket_counts[idx] += 1
+            included += 1
+
+    total_batch_size = n_gpus * batch_size
+    total_size = 0
+    for len_bucket in bucket_counts:
+        if len_bucket == 0:
+            continue
+        rem = (total_batch_size - (len_bucket % total_batch_size)) % total_batch_size
+        total_size += len_bucket + rem
+
+    steps_per_epoch = (total_size // n_gpus) // batch_size
+    return included, steps_per_epoch
+
+
+def _resolve_audio_path(audiopath):
+    """Resolve an audio path directly or against Applio root fallbacks."""
+    if os.path.exists(audiopath):
+        return audiopath
+    for root in (
+        os.environ.get("APPLIO_CODE_ROOT"),
+        os.environ.get("APPLIO_ROOT"),
+        now_dir,
+    ):
+        if root:
+            cand = os.path.join(root, audiopath)
+            if os.path.exists(cand):
+                return cand
+    return None
+
+
+def _read_hop_length(model_dir, sampling_rate):
+    """Read hop_length from config.json when present, otherwise infer from sample rate."""
+    config_path = os.path.join(model_dir, "config.json")
+    if os.path.isfile(config_path):
+        try:
+            with open(config_path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            hop = int(cfg.get("data", {}).get("hop_length", 0))
+            if hop > 0:
+                return hop
+        except (OSError, ValueError, TypeError):
+            pass
+    try:
+        sr = int(sampling_rate or 40000)
+    except (ValueError, TypeError):
+        sr = 40000
+    return _DEFAULT_HOP_LENGTHS.get(sr, 400)
+
+
+def estimate_training_steps(model_name, batch_size, total_epoch, sampling_rate, gpu):
+    """Estimate or compute exact total training steps and steps/epoch for the UI."""
+    try:
+        batch_size = max(1, int(batch_size or 1))
+    except (ValueError, TypeError):
+        batch_size = 1
+    try:
+        total_epoch = max(1, int(total_epoch or 1))
+    except (ValueError, TypeError):
+        total_epoch = 1
+    n_gpus = _parse_num_gpus(gpu)
+
+    name = str(model_name or "").strip()
+    models_root_abs = os.path.abspath(models_path)
+    model_dir = os.path.abspath(os.path.join(models_root_abs, name))
+    if (
+        not name
+        or os.path.commonpath([models_root_abs, model_dir]) != models_root_abs
+        or model_dir == models_root_abs
+        or not os.path.isdir(model_dir)
+    ):
+        return i18n("Run Preprocess / Extract Features first to calculate total steps.")
+
+    hop_length = _read_hop_length(model_dir, sampling_rate)
+    denom = 3 * hop_length
+
+    lengths = []
+    is_exact = False
+    filelist_path = os.path.join(model_dir, "filelist.txt")
+    if os.path.isfile(filelist_path):
+        try:
+            with open(filelist_path, "r", encoding="utf-8") as f:
+                for raw_line in f:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    parts = line.split("|")
+                    if len(parts) < 2 or not (1 <= len(parts[1]) <= 5000):
+                        continue
+                    resolved = _resolve_audio_path(parts[0])
+                    if resolved:
+                        lengths.append(os.path.getsize(resolved) // denom)
+            is_exact = len(lengths) > 0
+        except OSError:
+            lengths = []
+
+    if not lengths:
+        sliced_dir = os.path.join(model_dir, "sliced_audios")
+        if os.path.isdir(sliced_dir):
+            try:
+                for entry in os.scandir(sliced_dir):
+                    if entry.is_file() and entry.name.lower().endswith(".wav"):
+                        lengths.append(entry.stat().st_size // denom)
+            except OSError:
+                lengths = []
+
+    if not lengths:
+        return i18n("Run Preprocess / Extract Features first to calculate total steps.")
+
+    included_samples, steps_per_epoch = _count_bucket_sampler_steps(
+        lengths, batch_size, n_gpus
+    )
+    total_steps = steps_per_epoch * total_epoch
+
+    prefix = "" if is_exact else "~"
+    summary = (
+        f"{prefix}{total_steps:,} steps "
+        f"({prefix}{steps_per_epoch:,} steps/epoch × {total_epoch:,} epochs | "
+        f"{included_samples:,} slices, BS={batch_size}, GPUs={n_gpus})"
+    )
+    if not is_exact:
+        summary += (
+            f" · {i18n('Estimated from sliced_audios; run Extract Features for exact count')}"
+        )
+    if steps_per_epoch < 3:
+        summary += (
+            f" · ⚠️ {i18n('Steps/epoch < 3: training will fail unless Batch Size is lowered or more audio is added.')}"
+        )
+    elif steps_per_epoch < 15:
+        summary += (
+            f" · {i18n('Low steps/epoch; consider lowering Batch Size or increasing Total Epoch.')}"
+        )
+    return summary
+
+
 # Train Tab
 def train_tab():
     # Each session keeps its failure state; all sessions share one FIFO resource
@@ -823,7 +991,7 @@ def train_tab():
 
         with gr.Row():
             preprocess_button = gr.Button(i18n("Preprocess Dataset"), variant="primary")
-            preprocess_button.click(
+            preprocess_click = preprocess_button.click(
                 fn=_preprocess_with_toast,
                 inputs=[
                     queue_state,
@@ -925,7 +1093,7 @@ def train_tab():
             interactive=False,
         )
         extract_button = gr.Button(i18n("Extract Features"), variant="primary")
-        extract_button.click(
+        extract_click = extract_button.click(
             fn=_extract_with_toast,
             inputs=[
                 queue_state,
@@ -953,7 +1121,7 @@ def train_tab():
             batch_size = gr.Slider(
                 1,
                 64,
-                4,
+                12,
                 step=1,
                 label=i18n("Batch Size"),
                 info=i18n(
@@ -981,6 +1149,16 @@ def train_tab():
                 ),
                 interactive=True,
             )
+        estimated_steps_info = gr.Textbox(
+            label=i18n("Estimated Total Steps"),
+            info=i18n(
+                "Pre-calculated using the exact bucket sampler from filelist.txt (or sliced_audios before feature extraction)."
+            ),
+            value=estimate_training_steps(
+                "my-project", 12, 200, "40000", str(get_number_of_gpus())
+            ),
+            interactive=False,
+        )
         with gr.Accordion(i18n("Advanced Settings"), open=False):
             with gr.Row():
                 with gr.Column():
@@ -1022,7 +1200,7 @@ def train_tab():
                         info=i18n(
                             "Cache the dataset in GPU memory to speed up the training process."
                         ),
-                        value=False,
+                        value=True,
                         interactive=True,
                     )
                     checkpointing = gr.Checkbox(
@@ -1099,13 +1277,21 @@ def train_tab():
                             info=i18n(
                                 "Recommended for RefineGAN; may destabilize HiFi-GAN pretrained models."
                             ),
-                            value=False,
+                            value=True,
                             interactive=True,
                         )
                         use_cosine_lr = gr.Checkbox(
                             label=i18n("Cosine Annealing LR"),
                             info=i18n(
                                 "Use Cosine Annealing LR instead of ExponentialLR."
+                            ),
+                            value=True,
+                            interactive=True,
+                        )
+                        auto_scale_lr = gr.Checkbox(
+                            label=i18n("Auto Scale LR by Batch Size"),
+                            info=i18n(
+                                "Scale learning rate by sqrt(effective_batch_size / 8), clamped to 0.5x-1.5x for AdamW GAN stability."
                             ),
                             value=True,
                             interactive=True,
@@ -1195,7 +1381,7 @@ def train_tab():
                             info=i18n(
                                 "Add MRD spectral heads to v2 discriminator during training (keeps G compatible)."
                             ),
-                            value=False,
+                            value=True,
                             interactive=True,
                         )
                         mrd_warmup_epochs = gr.Number(
@@ -1401,11 +1587,26 @@ def train_tab():
                 inputs=[vocoder, sampling_rate],
                 outputs=[sampling_rate],
             )
-            refresh.click(
+            refresh_click = refresh.click(
                 fn=refresh_models_and_datasets,
                 inputs=[],
                 outputs=[model_name, dataset_path, dataset_archive],
             )
+            step_inputs = [model_name, batch_size, total_epoch, sampling_rate, gpu]
+            for step_trigger in step_inputs:
+                step_trigger.change(
+                    fn=estimate_training_steps,
+                    inputs=step_inputs,
+                    outputs=[estimated_steps_info],
+                    queue=False,
+                )
+            for workflow_event in (preprocess_click, extract_click, refresh_click):
+                workflow_event.then(
+                    fn=estimate_training_steps,
+                    inputs=step_inputs,
+                    outputs=[estimated_steps_info],
+                    queue=False,
+                )
             extract_archive_button.click(
                 fn=extract_dataset_archive,
                 inputs=[dataset_archive, delete_archive_after_extract],
@@ -1498,6 +1699,7 @@ def train_tab():
                     use_mrd_hybrid,
                     mrd_warmup_epochs,
                     torch_compile,
+                    auto_scale_lr,
                 ],
                 outputs=[train_output_info, train_button, stop_train_button],
                 **queue_options,

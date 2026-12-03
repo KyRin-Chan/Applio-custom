@@ -506,14 +506,14 @@ def run_train_script(
     pretrained: bool,
     cleanup: bool,
     index_algorithm: str = "Auto",
-    cache_data_in_gpu: bool = False,
+    cache_data_in_gpu: bool = True,
     custom_pretrained: bool = False,
     g_pretrained_path: str = None,
     d_pretrained_path: str = None,
     vocoder: str = "HiFi-GAN",
     checkpointing: bool = False,
     shutdown_check: bool = False,
-    multiscale_mel_loss: bool = False,
+    multiscale_mel_loss: bool = True,
     use_cosine_lr: bool = True,
     warmup_epochs: int = 2,
     cosine_eta_min: float = 2e-5,
@@ -524,9 +524,10 @@ def run_train_script(
     optimizer: str = "AdamW",
     grad_clip_g: float = 0.0,
     grad_clip_d: float = 0.0,
-    use_mrd_hybrid: bool = False,
+    use_mrd_hybrid: bool = True,
     mrd_warmup_epochs: int = 2,
     torch_compile: bool = False,
+    auto_scale_lr: bool = True,
 ):
     if pretrained:
         if not custom_pretrained:
@@ -598,6 +599,8 @@ def run_train_script(
                 int(mrd_warmup_epochs),
                 "--torch-compile",
                 torch_compile,
+                "--auto-scale-lr",
+                auto_scale_lr,
             ],
         ),
     ]
@@ -1180,7 +1183,7 @@ def extract(**kwargs):
     help="Training sampling rate.",
 )
 @click.option(
-    "--batch-size", type=click.IntRange(1, 50), default=8, help="Training batch size."
+    "--batch-size", type=click.IntRange(1, 64), default=12, help="Training batch size."
 )
 @click.option("--gpu", type=str, default="0", help="GPU device to use.")
 @click.option(
@@ -1207,9 +1210,8 @@ def extract(**kwargs):
     "--cleanup", is_flag=True, default=False, help="Clean up previous training attempt."
 )
 @click.option(
-    "--cache-data-in-gpu",
-    is_flag=True,
-    default=False,
+    "--cache-data-in-gpu/--no-cache-data-in-gpu",
+    default=True,
     help="Cache training data in GPU memory.",
 )
 @click.option(
@@ -1219,9 +1221,8 @@ def extract(**kwargs):
     help="Index file generation algorithm.",
 )
 @click.option(
-    "--multiscale-mel-loss",
-    is_flag=True,
-    default=False,
+    "--multiscale-mel-loss/--no-multiscale-mel-loss",
+    default=True,
     help="Enable Multi-Scale Mel Spectrogram loss.",
 )
 @click.option(
@@ -1284,7 +1285,7 @@ def extract(**kwargs):
 )
 @click.option(
     "--use-mrd-hybrid/--no-mrd-hybrid",
-    default=False,
+    default=True,
     help="Attach 3 MRD spectral heads onto v2 MPD during training (keeps legacy RefineGAN inference compatibility).",
 )
 @click.option(
@@ -1297,6 +1298,11 @@ def extract(**kwargs):
     "--torch-compile/--no-torch-compile",
     default=False,
     help="Compile fixed-shape generator decoder and discriminator with torch.compile (Linux/CUDA recommended).",
+)
+@click.option(
+    "--auto-scale-lr/--no-auto-scale-lr",
+    default=True,
+    help="Auto-scale learning rate by sqrt(effective_batch_size / 8), clamped to 0.5x-1.5x.",
 )
 def train(**kwargs):
     """Train an RVC model."""
@@ -1332,6 +1338,7 @@ def train(**kwargs):
         use_mrd_hybrid=kwargs["use_mrd_hybrid"],
         mrd_warmup_epochs=kwargs["mrd_warmup_epochs"],
         torch_compile=kwargs["torch_compile"],
+        auto_scale_lr=kwargs["auto_scale_lr"],
     )
     click.echo(result)
 
