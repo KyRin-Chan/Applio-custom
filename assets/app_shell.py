@@ -71,11 +71,11 @@ _ICONS = json.loads((_ROOT / "icons.json").read_text(encoding="utf-8"))
 
 def stylesheet():
     css = (_ROOT / "shell.css").read_text(encoding="utf-8")
-    font = _ROOT / "Syne-Variable.ttf"
+    font = _ROOT / "Comfortaa-Variable.ttf"
     if font.is_file():
         data = base64.b64encode(font.read_bytes()).decode("ascii")
         css += (
-            '\n@font-face{font-family:"Applio Syne";font-style:normal;font-weight:400 800;font-display:swap;src:url(data:font/ttf;base64,'
+            '\n@font-face{font-family:"Comfortaa";font-style:normal;font-weight:300 700;font-display:swap;src:url(data:font/ttf;base64,'
             + data
             + ') format("truetype");}'
         )
@@ -90,9 +90,11 @@ def create_theme():
         secondary_hue="neutral",
         neutral_hue="neutral",
         font=[
-            gr.themes.Font(name) for name in ("Applio Syne", "Segoe UI", "sans-serif")
+            gr.themes.Font(name) for name in ("Comfortaa", "Segoe UI", "sans-serif")
         ],
-        font_mono=[gr.themes.Font(name) for name in ("Consolas", "monospace")],
+        font_mono=[
+            gr.themes.Font(name) for name in ("Comfortaa", "Segoe UI", "sans-serif")
+        ],
     )
 
 

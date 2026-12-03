@@ -4,7 +4,7 @@ from rvc.lib.terminal import get_capture
 
 TERMINAL_CSS = """
 #applio-terminal textarea {
-    font-family: ui-monospace, Consolas, monospace;
+    font-family: var(--font, "Comfortaa", "Segoe UI", sans-serif);
     background: #101014;
     color: #e4e4e7;
     font-size: 13px;

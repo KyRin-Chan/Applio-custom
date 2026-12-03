@@ -65,7 +65,8 @@ body, .gradio-container {
   --link-text-color-hover: white;
   --panel-background-fill: var(--app-panel);
   --panel-border-color: var(--app-border);
-  --font: "Applio Syne", "Segoe UI", sans-serif;
+  --font: "Comfortaa", "Segoe UI", sans-serif !important;
+  --font-mono: "Comfortaa", "Segoe UI", sans-serif !important;
   background: var(--app-bg) !important;
   color: var(--app-text);
   color-scheme: dark;

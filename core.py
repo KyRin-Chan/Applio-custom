@@ -601,8 +601,32 @@ def run_train_script(
             ],
         ),
     ]
+    config_file_path = os.path.join(logs_path, model_name, "config.json")
+    try:
+        if os.path.isfile(config_file_path):
+            with open(config_file_path, "r", encoding="utf-8") as cfg_file:
+                config_data = json.load(cfg_file)
+            if config_data.pop("training_stopped", None) is not None:
+                with open(config_file_path, "w", encoding="utf-8") as cfg_file:
+                    json.dump(config_data, cfg_file, indent=4)
+    except Exception:
+        pass
+
     result = run_quiet(command)
     if result.returncode != 0:
+        stopped_by_user = False
+        try:
+            if os.path.isfile(config_file_path):
+                with open(config_file_path, "r", encoding="utf-8") as cfg_file:
+                    config_data = json.load(cfg_file)
+                if config_data.pop("training_stopped", False):
+                    stopped_by_user = True
+                    with open(config_file_path, "w", encoding="utf-8") as cfg_file:
+                        json.dump(config_data, cfg_file, indent=4)
+        except Exception:
+            pass
+        if stopped_by_user:
+            return f"Training stopped for model {model_name}."
         return f"Training failed for model {model_name}. Please check the console logs for more details."
 
     run_index_script(model_name, index_algorithm)

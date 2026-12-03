@@ -318,8 +318,9 @@ def main():
             try:
                 existing_data = json.load(pid_file)
                 pid_data.update(existing_data)
-                # Drop stale PIDs from crashed runs before appending new ones.
+                # Drop stale PIDs and stop flag from prior runs before appending new ones.
                 pid_data["process_pids"] = []
+                pid_data.pop("training_stopped", None)
             except json.JSONDecodeError:
                 pass
         with open(config_save_path, "w") as pid_file:
@@ -350,10 +351,19 @@ def main():
         failed_children = [c for c in children if c.exitcode and c.exitcode != 0]
         if failed_children:
             exit_code = failed_children[0].exitcode or 1
-            print(
-                f"Error: Training worker process failed with exit code {exit_code}.",
-                flush=True,
-            )
+            stopped_by_user = False
+            try:
+                with open(config_save_path, "r", encoding="utf-8") as pid_file:
+                    stopped_by_user = bool(json.load(pid_file).get("training_stopped"))
+            except Exception:
+                pass
+            if stopped_by_user:
+                print("Training stopped by user.", flush=True)
+            else:
+                print(
+                    f"Error: Training worker process failed with exit code {exit_code}.",
+                    flush=True,
+                )
             sys.exit(exit_code)
 
     if cleanup:

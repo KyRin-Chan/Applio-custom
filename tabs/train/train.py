@@ -553,7 +553,11 @@ def auto_enable_checkpointing():
 
 
 def _run_training_step(queue_state, stage, operation, args):
-    """Block dependent work after a failed step; retrying that step unblocks it."""
+    """Block dependent work after a failed step; retrying that step unblocks it.
+
+    Stages: 1 = preprocess, 2 = extract features, 3 = training and index
+    generation (both depend only on stages 1-2, not on each other).
+    """
     model = str(args[0] or "")
     failed_stage = queue_state.get(model)
     if failed_stage is not None and failed_stage < stage:
@@ -613,7 +617,7 @@ def train_tab():
         return _run_training_step(state, 2, extract, args)
 
     def _index_in_queue(state, *args):
-        return _run_training_step(state, 4, run_index_script, args)
+        return _run_training_step(state, 3, run_index_script, args)
 
     # Model settings section
     with step_card(

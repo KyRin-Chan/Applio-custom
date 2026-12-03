@@ -5,6 +5,8 @@ import sys
 import gradio as gr
 import psutil
 
+from rvc.lib.user_config import get_logs_dir
+
 now_dir = os.getcwd()
 
 
@@ -12,7 +14,7 @@ def stop_train(model_name: str):
     if not model_name or model_name == "":
         return
 
-    pid_file_path = os.path.join(now_dir, "logs", model_name, "config.json")
+    pid_file_path = os.path.join(get_logs_dir(), model_name, "config.json")
     killed = 0
 
     try:
@@ -22,6 +24,8 @@ def stop_train(model_name: str):
 
         with open(pid_file_path, "w", encoding="utf-8") as pid_file:
             pid_data.pop("process_pids", None)
+            if pids:
+                pid_data["training_stopped"] = True
             json.dump(pid_data, pid_file, indent=4)
 
         for pid in pids:
@@ -39,6 +43,13 @@ def stop_train(model_name: str):
                     killed += 1
                 except:
                     pass
+
+        if pids and killed == 0:
+            with open(pid_file_path, "r", encoding="utf-8") as pid_file:
+                pid_data = json.load(pid_file)
+            if pid_data.pop("training_stopped", None) is not None:
+                with open(pid_file_path, "w", encoding="utf-8") as pid_file:
+                    json.dump(pid_data, pid_file, indent=4)
 
         # if killed > 0:
         #    gr.Info(f"Training stopped successfully ({killed} process(es) terminated)")
