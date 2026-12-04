@@ -202,6 +202,7 @@ class SineGenerator(nn.Module):
         sine_amp=0.1,
         noise_std=0.003,
         voiced_threshold=0,
+        fp32_precision_guard: bool = False,
     ):
         super(SineGenerator, self).__init__()
         self.sine_amp = sine_amp
@@ -210,6 +211,7 @@ class SineGenerator(nn.Module):
         self.dim = self.harmonic_num + 1
         self.sampling_rate = samp_rate
         self.voiced_threshold = voiced_threshold
+        self.fp32_precision_guard = fp32_precision_guard
 
         self.merge = nn.Sequential(
             nn.Linear(self.dim, 1, bias=False),
@@ -248,6 +250,36 @@ class SineGenerator(nn.Module):
         return sines
 
     def forward(self, f0):
+        if self.fp32_precision_guard:
+            with torch.amp.autocast(
+                device_type="cuda" if f0.is_cuda else "cpu", enabled=False
+            ):
+                f0 = f0.float()
+                with torch.no_grad():
+                    f0_buf = torch.zeros(
+                        f0.shape[0],
+                        f0.shape[1],
+                        self.dim,
+                        dtype=torch.float32,
+                        device=f0.device,
+                    )
+                    # fundamental component
+                    f0_buf[:, :, 0] = f0[:, :, 0]
+                    for idx in np.arange(self.harmonic_num):
+                        f0_buf[:, :, idx + 1] = f0_buf[:, :, 0] * (idx + 2)
+
+                    sine_waves = self._f02sine(f0_buf) * self.sine_amp
+
+                    uv = self._f02uv(f0)
+
+                    noise_amp = uv * self.noise_std + (1 - uv) * self.sine_amp / 3
+                    noise = noise_amp * torch.randn_like(sine_waves)
+
+                    sine_waves = sine_waves * uv + noise
+
+                # merge with grad
+                return self.merge(sine_waves)
+
         with torch.no_grad():
             f0_buf = torch.zeros(f0.shape[0], f0.shape[1], self.dim, device=f0.device)
             # fundamental component
@@ -299,14 +331,18 @@ class RefineGANGenerator(nn.Module):
         gin_channels: int = 256,
         checkpointing: bool = False,
         upsample_initial_channel=512,
+        fp32_precision_guard: bool = False,
     ):
         super().__init__()
         self.upsample_rates = upsample_rates
         self.leaky_relu_slope = leaky_relu_slope
         self.checkpointing = checkpointing
+        self.fp32_precision_guard = fp32_precision_guard
 
         self.upp = np.prod(upsample_rates)
-        self.m_source = SineGenerator(sample_rate)
+        self.m_source = SineGenerator(
+            sample_rate, fp32_precision_guard=fp32_precision_guard
+        )
 
         # expanded f0 sinegen -> match mel_conv
         # (8, 1, 17280) -> (8, 16, 17280)
@@ -389,10 +425,23 @@ class RefineGANGenerator(nn.Module):
 
     def forward(self, mel: torch.Tensor, f0: torch.Tensor, g: torch.Tensor = None):
         f0_size = mel.shape[-1]
-        # change f0 helper to full size
-        f0 = F.interpolate(f0.unsqueeze(1), size=f0_size * self.upp, mode="linear")
-        # get f0 turned into sines harmonics
-        har_source = self.m_source(f0.transpose(1, 2)).transpose(1, 2)
+        if self.fp32_precision_guard:
+            with torch.amp.autocast(
+                device_type="cuda" if f0.is_cuda else "cpu", enabled=False
+            ):
+                # change f0 helper to full size
+                f0 = F.interpolate(
+                    f0.float().unsqueeze(1), size=f0_size * self.upp, mode="linear"
+                )
+                # get f0 turned into sines harmonics
+                har_source = self.m_source(f0.transpose(1, 2)).transpose(1, 2)
+        else:
+            # change f0 helper to full size
+            f0 = F.interpolate(
+                f0.unsqueeze(1), size=f0_size * self.upp, mode="linear"
+            )
+            # get f0 turned into sines harmonics
+            har_source = self.m_source(f0.transpose(1, 2)).transpose(1, 2)
         # prepare for fusion to mel
         x = self.pre_conv(har_source)
         # downsampled/upchanneled versions for each upscale
@@ -436,9 +485,17 @@ class RefineGANGenerator(nn.Module):
                 x = torch.cat([x, down], dim=1)
                 x = res(x)
 
-        x = F.leaky_relu(x, self.leaky_relu_slope)
-        x = self.conv_post(x)
-        x = torch.tanh(x)
+        if self.fp32_precision_guard:
+            with torch.amp.autocast(
+                device_type="cuda" if x.is_cuda else "cpu", enabled=False
+            ):
+                x = F.leaky_relu(x.float(), self.leaky_relu_slope)
+                x = self.conv_post(x)
+                x = torch.tanh(x)
+        else:
+            x = F.leaky_relu(x, self.leaky_relu_slope)
+            x = self.conv_post(x)
+            x = torch.tanh(x)
 
         return x
 

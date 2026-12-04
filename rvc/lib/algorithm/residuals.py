@@ -123,6 +123,7 @@ class ResidualCouplingBlock(torch.nn.Module):
         n_layers: int,
         n_flows: int = 4,
         gin_channels: int = 0,
+        fp32_precision_guard: bool = False,
     ):
         super(ResidualCouplingBlock, self).__init__()
         self.channels = channels
@@ -132,6 +133,7 @@ class ResidualCouplingBlock(torch.nn.Module):
         self.n_layers = n_layers
         self.n_flows = n_flows
         self.gin_channels = gin_channels
+        self.fp32_precision_guard = fp32_precision_guard
 
         self.flows = torch.nn.ModuleList()
         for _ in range(n_flows):
@@ -144,6 +146,7 @@ class ResidualCouplingBlock(torch.nn.Module):
                     n_layers,
                     gin_channels=gin_channels,
                     mean_only=True,
+                    fp32_precision_guard=fp32_precision_guard,
                 )
             )
             self.flows.append(Flip())
@@ -204,6 +207,7 @@ class ResidualCouplingLayer(torch.nn.Module):
         p_dropout: float = 0,
         gin_channels: int = 0,
         mean_only: bool = False,
+        fp32_precision_guard: bool = False,
     ):
         assert channels % 2 == 0, "channels should be divisible by 2"
         super().__init__()
@@ -214,6 +218,7 @@ class ResidualCouplingLayer(torch.nn.Module):
         self.n_layers = n_layers
         self.half_channels = channels // 2
         self.mean_only = mean_only
+        self.fp32_precision_guard = fp32_precision_guard
 
         self.pre = torch.nn.Conv1d(self.half_channels, hidden_channels, 1)
         self.enc = WaveNet(
@@ -240,6 +245,30 @@ class ResidualCouplingLayer(torch.nn.Module):
         x0, x1 = torch.split(x, [self.half_channels] * 2, 1)
         h = self.pre(x0) * x_mask
         h = self.enc(h, x_mask, g=g)
+        if self.fp32_precision_guard:
+            with torch.amp.autocast(
+                device_type="cuda" if h.is_cuda else "cpu", enabled=False
+            ):
+                x0_fp32 = x0.float()
+                x1_fp32 = x1.float()
+                x_mask_fp32 = x_mask.float()
+                stats = self.post(h.float()) * x_mask_fp32
+                if not self.mean_only:
+                    m, logs = torch.split(stats, [self.half_channels] * 2, 1)
+                else:
+                    m = stats
+                    logs = torch.zeros_like(m)
+
+                if not reverse:
+                    x1_fp32 = m + x1_fp32 * torch.exp(logs) * x_mask_fp32
+                    x = torch.cat([x0_fp32, x1_fp32], 1)
+                    logdet = torch.sum(logs, [1, 2])
+                    return x, logdet
+                else:
+                    x1_fp32 = (x1_fp32 - m) * torch.exp(-logs) * x_mask_fp32
+                    x = torch.cat([x0_fp32, x1_fp32], 1)
+                    return x
+
         stats = self.post(h) * x_mask
         if not self.mean_only:
             m, logs = torch.split(stats, [self.half_channels] * 2, 1)

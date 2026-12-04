@@ -201,6 +201,7 @@ class LegacySineGenerator(nn.Module):
         sine_amp=0.1,
         noise_std=0.003,
         voiced_threshold=0,
+        fp32_precision_guard: bool = False,
     ):
         super().__init__()
         self.sine_amp = sine_amp
@@ -209,6 +210,7 @@ class LegacySineGenerator(nn.Module):
         self.dim = self.harmonic_num + 1
         self.sampling_rate = samp_rate
         self.voiced_threshold = voiced_threshold
+        self.fp32_precision_guard = fp32_precision_guard
 
         self.merge = nn.Sequential(
             nn.Linear(self.dim, 1, bias=False),
@@ -242,6 +244,32 @@ class LegacySineGenerator(nn.Module):
         return sines
 
     def forward(self, f0):
+        if self.fp32_precision_guard:
+            with torch.amp.autocast(
+                device_type="cuda" if f0.is_cuda else "cpu", enabled=False
+            ):
+                with torch.no_grad():
+                    f0_fp32 = f0.float()
+                    f0_buf = torch.zeros(
+                        f0_fp32.shape[0],
+                        f0_fp32.shape[1],
+                        self.dim,
+                        dtype=torch.float32,
+                        device=f0_fp32.device,
+                    )
+                    f0_buf[:, :, 0] = f0_fp32[:, :, 0]
+                    for idx in np.arange(self.harmonic_num):
+                        f0_buf[:, :, idx + 1] = f0_buf[:, :, 0] * (idx + 2)
+
+                    sine_waves = self._f02sine(f0_buf) * self.sine_amp
+                    uv = self._f02uv(f0_fp32)
+                    noise_amp = uv * self.noise_std + (1 - uv) * self.sine_amp / 3
+                    noise = noise_amp * torch.randn_like(sine_waves)
+                    sine_waves = sine_waves * uv + noise
+                    sine_waves = sine_waves - sine_waves.mean(dim=1, keepdim=True)
+
+                return self.merge(sine_waves)
+
         with torch.no_grad():
             f0_fp32 = f0.float()
             f0_buf = torch.zeros(
@@ -280,15 +308,19 @@ class RefineGANLegacyGenerator(nn.Module):
         gin_channels: int = 256,
         checkpointing: bool = False,
         upsample_initial_channel: int = 512,
+        fp32_precision_guard: bool = False,
     ):
         super().__init__()
 
         self.upsample_rates = upsample_rates
         self.leaky_relu_slope = leaky_relu_slope
         self.checkpointing = checkpointing
+        self.fp32_precision_guard = fp32_precision_guard
 
         self.upp = np.prod(upsample_rates)
-        self.m_source = LegacySineGenerator(sample_rate)
+        self.m_source = LegacySineGenerator(
+            sample_rate, fp32_precision_guard=fp32_precision_guard
+        )
 
         self.pre_conv = weight_norm(
             nn.Conv1d(
@@ -380,10 +412,21 @@ class RefineGANLegacyGenerator(nn.Module):
         )
 
     def forward(self, mel: torch.Tensor, f0: torch.Tensor, g: torch.Tensor = None):
-        f0 = F.interpolate(
-            f0.unsqueeze(1), size=mel.shape[-1] * self.upp, mode="linear"
-        )
-        har_source = self.m_source(f0.transpose(1, 2)).transpose(1, 2)
+        if self.fp32_precision_guard:
+            with torch.amp.autocast(
+                device_type="cuda" if f0.is_cuda else "cpu", enabled=False
+            ):
+                f0 = F.interpolate(
+                    f0.float().unsqueeze(1),
+                    size=mel.shape[-1] * self.upp,
+                    mode="linear",
+                )
+                har_source = self.m_source(f0.transpose(1, 2)).transpose(1, 2)
+        else:
+            f0 = F.interpolate(
+                f0.unsqueeze(1), size=mel.shape[-1] * self.upp, mode="linear"
+            )
+            har_source = self.m_source(f0.transpose(1, 2)).transpose(1, 2)
 
         x = self.pre_conv(har_source)
         x = F.interpolate(x, size=mel.shape[-1], mode="linear")
@@ -412,9 +455,17 @@ class RefineGANLegacyGenerator(nn.Module):
                 x = torch.cat([x, down(har_source)], dim=1)
                 x = res(x)
 
-        x = F.leaky_relu(x, self.leaky_relu_slope)
-        x = self.conv_post(x)
-        x = torch.tanh(x)
+        if self.fp32_precision_guard:
+            with torch.amp.autocast(
+                device_type="cuda" if x.is_cuda else "cpu", enabled=False
+            ):
+                x = F.leaky_relu(x.float(), self.leaky_relu_slope)
+                x = self.conv_post(x)
+                x = torch.tanh(x)
+        else:
+            x = F.leaky_relu(x, self.leaky_relu_slope)
+            x = self.conv_post(x)
+            x = torch.tanh(x)
 
         return x
 

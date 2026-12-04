@@ -63,12 +63,14 @@ class Synthesizer(torch.nn.Module):
         vocoder: str = "HiFi-GAN",
         randomized: bool = True,
         checkpointing: bool = False,
+        fp32_precision_guard: bool = False,
         **kwargs,
     ):
         super().__init__()
         self.segment_size = segment_size
         self.use_f0 = use_f0
         self.randomized = randomized
+        self.fp32_precision_guard = fp32_precision_guard
 
         self.enc_p = TextEncoder(
             inter_channels,
@@ -80,6 +82,7 @@ class Synthesizer(torch.nn.Module):
             p_dropout,
             text_enc_hidden_dim,
             f0=use_f0,
+            fp32_precision_guard=fp32_precision_guard,
         )
         print(f"Using {vocoder} vocoder")
         if use_f0:
@@ -95,6 +98,7 @@ class Synthesizer(torch.nn.Module):
                     sample_rate=sr,
                     harmonic_num=8,
                     checkpointing=checkpointing,
+                    fp32_precision_guard=fp32_precision_guard,
                 )
             elif vocoder == "RefineGAN":
                 self.dec = RefineGANGenerator(
@@ -104,6 +108,7 @@ class Synthesizer(torch.nn.Module):
                     start_channels=16,
                     num_mels=inter_channels,
                     checkpointing=checkpointing,
+                    fp32_precision_guard=fp32_precision_guard,
                 )
             elif vocoder == "RefineGAN (Legacy)":
                 self.dec = RefineGANLegacyGenerator(
@@ -114,6 +119,7 @@ class Synthesizer(torch.nn.Module):
                     num_mels=inter_channels,
                     upsample_initial_channel=upsample_initial_channel,
                     checkpointing=checkpointing,
+                    fp32_precision_guard=fp32_precision_guard,
                 )
             else:
                 self.dec = HiFiGANNSFGenerator(
@@ -126,6 +132,7 @@ class Synthesizer(torch.nn.Module):
                     gin_channels=gin_channels,
                     sr=sr,
                     checkpointing=checkpointing,
+                    fp32_precision_guard=fp32_precision_guard,
                 )
         else:
             if vocoder == "MRF HiFi-GAN":
@@ -148,6 +155,7 @@ class Synthesizer(torch.nn.Module):
                     upsample_initial_channel,
                     upsample_kernel_sizes,
                     gin_channels=gin_channels,
+                    fp32_precision_guard=fp32_precision_guard,
                 )
         self.enc_q = PosteriorEncoder(
             spec_channels,
@@ -157,6 +165,7 @@ class Synthesizer(torch.nn.Module):
             1,
             16,
             gin_channels=gin_channels,
+            fp32_precision_guard=fp32_precision_guard,
         )
         self.flow = ResidualCouplingBlock(
             inter_channels,
@@ -165,6 +174,7 @@ class Synthesizer(torch.nn.Module):
             1,
             3,
             gin_channels=gin_channels,
+            fp32_precision_guard=fp32_precision_guard,
         )
         self.emb_g = torch.nn.Embedding(spk_embed_dim, gin_channels)
 
@@ -265,7 +275,20 @@ class Synthesizer(torch.nn.Module):
         """Prepare decoder inputs separately for hybrid Torch/ONNX inference."""
         g = self.emb_g(sid).unsqueeze(-1)
         m_p, logs_p, x_mask = self.enc_p(phone, pitch, phone_lengths)
-        z_p = (m_p + torch.exp(logs_p) * torch.randn_like(m_p) * 0.66666) * x_mask
+        if self.fp32_precision_guard:
+            with torch.amp.autocast(
+                device_type="cuda" if m_p.is_cuda else "cpu", enabled=False
+            ):
+                m_p = m_p.float()
+                logs_p = logs_p.float()
+                x_mask = x_mask.float()
+                z_p = (
+                    m_p + torch.exp(logs_p) * torch.randn_like(m_p) * 0.66666
+                ) * x_mask
+        else:
+            z_p = (
+                m_p + torch.exp(logs_p) * torch.randn_like(m_p) * 0.66666
+            ) * x_mask
 
         if skip_head is not None:
             head = skip_head

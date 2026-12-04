@@ -35,10 +35,12 @@ class HiFiGANGenerator(torch.nn.Module):
         upsample_initial_channel: int,
         upsample_kernel_sizes: list,
         gin_channels: int = 0,
+        fp32_precision_guard: bool = False,
     ):
         super(HiFiGANGenerator, self).__init__()
         self.num_kernels = len(resblock_kernel_sizes)
         self.num_upsamples = len(upsample_rates)
+        self.fp32_precision_guard = fp32_precision_guard
         self.conv_pre = torch.nn.Conv1d(
             initial_channel, upsample_initial_channel, 7, 1, padding=3
         )
@@ -88,10 +90,18 @@ class HiFiGANGenerator(torch.nn.Module):
                     xs += self.resblocks[i * self.num_kernels + j](x)
             x = xs / self.num_kernels
         # in-place call
-        x = torch.nn.functional.leaky_relu(x)
-        x = self.conv_post(x)
-        # in-place call
-        x = torch.tanh(x)
+        if self.fp32_precision_guard:
+            with torch.amp.autocast(
+                device_type="cuda" if x.is_cuda else "cpu", enabled=False
+            ):
+                x = torch.nn.functional.leaky_relu(x.float())
+                x = self.conv_post(x)
+                x = torch.tanh(x)
+        else:
+            x = torch.nn.functional.leaky_relu(x)
+            x = self.conv_post(x)
+            # in-place call
+            x = torch.tanh(x)
 
         return x
 
@@ -134,6 +144,7 @@ class SineGenerator(torch.nn.Module):
         sine_amplitude: float = 0.1,
         noise_stddev: float = 0.003,
         voiced_threshold: float = 0.0,
+        fp32_precision_guard: bool = False,
     ):
         super(SineGenerator, self).__init__()
         self.sampling_rate = sampling_rate
@@ -142,6 +153,7 @@ class SineGenerator(torch.nn.Module):
         self.noise_stddev = noise_stddev
         self.voiced_threshold = voiced_threshold
         self.waveform_dim = self.num_harmonics + 1  # fundamental + harmonics
+        self.fp32_precision_guard = fp32_precision_guard
 
     def _compute_voiced_unvoiced(self, f0: torch.Tensor):
         """
@@ -195,6 +207,44 @@ class SineGenerator(torch.nn.Module):
         return sine_waves
 
     def forward(self, f0: torch.Tensor, upsampling_factor: int):
+        if self.fp32_precision_guard:
+            with torch.amp.autocast(
+                device_type="cuda" if f0.is_cuda else "cpu", enabled=False
+            ):
+                f0 = f0.float()
+                with torch.no_grad():
+                    # Expand `f0` to include waveform dimensions
+                    f0 = f0.unsqueeze(-1)
+
+                    # Generate sine waves
+                    sine_waves = (
+                        self._generate_sine_wave(f0, upsampling_factor)
+                        * self.sine_amplitude
+                    )
+
+                    # Compute voiced/unvoiced mask
+                    voiced_mask = self._compute_voiced_unvoiced(f0)
+
+                    # Upsample voiced/unvoiced mask
+                    voiced_mask = torch.nn.functional.interpolate(
+                        voiced_mask.transpose(2, 1),
+                        scale_factor=float(upsampling_factor),
+                        mode="nearest",
+                    ).transpose(2, 1)
+
+                    # Compute noise amplitude
+                    noise_amplitude = voiced_mask * self.noise_stddev + (
+                        1 - voiced_mask
+                    ) * (self.sine_amplitude / 3)
+
+                    # Add Gaussian noise
+                    noise = noise_amplitude * torch.randn_like(sine_waves)
+
+                    # Combine sine waves and noise
+                    sine_waveforms = sine_waves * voiced_mask + noise
+
+                return sine_waveforms, voiced_mask, noise
+
         with torch.no_grad():
             # Expand `f0` to include waveform dimensions
             f0 = f0.unsqueeze(-1)

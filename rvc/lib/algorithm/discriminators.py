@@ -32,6 +32,7 @@ class MultiPeriodDiscriminator(torch.nn.Module):
         use_spectral_norm: bool = False,
         checkpointing: bool = False,
         version: str = "v2",
+        fp32_precision_guard: bool = False,
     ):
         super().__init__()
 
@@ -55,7 +56,11 @@ class MultiPeriodDiscriminator(torch.nn.Module):
             [DiscriminatorS(use_spectral_norm=use_spectral_norm)]
             + [DiscriminatorP(p, use_spectral_norm=use_spectral_norm) for p in periods]
             + [
-                DiscriminatorR(r, use_spectral_norm=use_spectral_norm)
+                DiscriminatorR(
+                    r,
+                    use_spectral_norm=use_spectral_norm,
+                    fp32_precision_guard=fp32_precision_guard,
+                )
                 for r in resolutions
             ]
         )
@@ -226,11 +231,17 @@ class DiscriminatorP(torch.nn.Module):
 
 
 class DiscriminatorR(torch.nn.Module):
-    def __init__(self, resolution, use_spectral_norm=False):
+    def __init__(
+        self,
+        resolution,
+        use_spectral_norm=False,
+        fp32_precision_guard: bool = False,
+    ):
         super().__init__()
 
         self.resolution = resolution
         self.lrelu_slope = 0.1
+        self.fp32_precision_guard = fp32_precision_guard
         self.register_buffer(
             "window",
             torch.ones(resolution[2], dtype=torch.float32),
@@ -305,22 +316,31 @@ class DiscriminatorR(torch.nn.Module):
         n_fft, hop_length, win_length = self.resolution
         pad = int((n_fft - hop_length) / 2)
         orig_dtype = x.dtype
-        x = F.pad(
-            x.float(),
-            (pad, pad),
-            mode="reflect",
-        ).squeeze(1)
-        window = self.window.to(device=x.device, dtype=torch.float32)
-        x = torch.stft(
-            x,
-            n_fft=n_fft,
-            hop_length=hop_length,
-            win_length=win_length,
-            window=window,
-            center=False,
-            return_complex=True,
-        )
 
-        mag = torch.norm(torch.view_as_real(x), p=2, dim=-1)  # [B, F, TT]
+        def _compute_mag():
+            x_padded = F.pad(
+                x.float(),
+                (pad, pad),
+                mode="reflect",
+            ).squeeze(1)
+            window = self.window.to(device=x.device, dtype=torch.float32)
+            stft_out = torch.stft(
+                x_padded,
+                n_fft=n_fft,
+                hop_length=hop_length,
+                win_length=win_length,
+                window=window,
+                center=False,
+                return_complex=True,
+            )
+            return torch.norm(torch.view_as_real(stft_out), p=2, dim=-1)  # [B, F, TT]
+
+        if self.fp32_precision_guard:
+            with torch.amp.autocast(
+                device_type="cuda" if x.is_cuda else "cpu", enabled=False
+            ):
+                mag = _compute_mag()
+        else:
+            mag = _compute_mag()
 
         return mag.to(orig_dtype)

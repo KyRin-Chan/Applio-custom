@@ -33,19 +33,34 @@ class SourceModuleHnNSF(torch.nn.Module):
         sine_amp: float = 0.1,
         add_noise_std: float = 0.003,
         voiced_threshod: float = 0,
+        fp32_precision_guard: bool = False,
     ):
         super(SourceModuleHnNSF, self).__init__()
 
         self.sine_amp = sine_amp
         self.noise_std = add_noise_std
+        self.fp32_precision_guard = fp32_precision_guard
 
         self.l_sin_gen = SineGenerator(
-            sample_rate, harmonic_num, sine_amp, add_noise_std, voiced_threshod
+            sample_rate,
+            harmonic_num,
+            sine_amp,
+            add_noise_std,
+            voiced_threshod,
+            fp32_precision_guard=fp32_precision_guard,
         )
         self.l_linear = torch.nn.Linear(harmonic_num + 1, 1)
         self.l_tanh = torch.nn.Tanh()
 
     def forward(self, x: torch.Tensor, upsample_factor: int = 1):
+        if self.fp32_precision_guard:
+            with torch.amp.autocast(
+                device_type="cuda" if x.is_cuda else "cpu", enabled=False
+            ):
+                sine_wavs, uv, _ = self.l_sin_gen(x.float(), upsample_factor)
+                sine_wavs = sine_wavs.float()
+                sine_merge = self.l_tanh(self.l_linear(sine_wavs))
+                return sine_merge, None, None
         sine_wavs, uv, _ = self.l_sin_gen(x, upsample_factor)
         sine_wavs = sine_wavs.to(dtype=self.l_linear.weight.dtype)
         sine_merge = self.l_tanh(self.l_linear(sine_wavs))
@@ -83,14 +98,20 @@ class HiFiGANNSFGenerator(torch.nn.Module):
         gin_channels: int,
         sr: int,
         checkpointing: bool = False,
+        fp32_precision_guard: bool = False,
     ):
         super(HiFiGANNSFGenerator, self).__init__()
 
         self.num_kernels = len(resblock_kernel_sizes)
         self.num_upsamples = len(upsample_rates)
         self.checkpointing = checkpointing
+        self.fp32_precision_guard = fp32_precision_guard
         self.f0_upsamp = torch.nn.Upsample(scale_factor=math.prod(upsample_rates))
-        self.m_source = SourceModuleHnNSF(sample_rate=sr, harmonic_num=0)
+        self.m_source = SourceModuleHnNSF(
+            sample_rate=sr,
+            harmonic_num=0,
+            fp32_precision_guard=fp32_precision_guard,
+        )
 
         self.conv_pre = torch.nn.Conv1d(
             initial_channel, upsample_initial_channel, 7, 1, padding=3
@@ -206,8 +227,15 @@ class HiFiGANNSFGenerator(torch.nn.Module):
                 )
             x = xs / self.num_kernels
 
-        x = torch.nn.functional.leaky_relu(x)
-        x = torch.tanh(self.conv_post(x))
+        if self.fp32_precision_guard:
+            with torch.amp.autocast(
+                device_type="cuda" if x.is_cuda else "cpu", enabled=False
+            ):
+                x = torch.nn.functional.leaky_relu(x.float())
+                x = torch.tanh(self.conv_post(x))
+        else:
+            x = torch.nn.functional.leaky_relu(x)
+            x = torch.tanh(self.conv_post(x))
 
         return x
 

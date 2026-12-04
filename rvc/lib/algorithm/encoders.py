@@ -112,10 +112,12 @@ class TextEncoder(torch.nn.Module):
         p_dropout: float,
         embedding_dim: int,
         f0: bool = True,
+        fp32_precision_guard: bool = False,
     ):
         super().__init__()
         self.hidden_channels = hidden_channels
         self.out_channels = out_channels
+        self.fp32_precision_guard = fp32_precision_guard
         self.emb_phone = torch.nn.Linear(embedding_dim, hidden_channels)
         self.lrelu = torch.nn.LeakyReLU(0.1, inplace=True)
         self.emb_pitch = torch.nn.Embedding(256, hidden_channels) if f0 else None
@@ -138,6 +140,14 @@ class TextEncoder(torch.nn.Module):
 
         x_mask = sequence_mask(lengths, x.size(2)).unsqueeze(1).to(x.dtype)
         x = self.encoder(x, x_mask)
+        if self.fp32_precision_guard:
+            with torch.amp.autocast(
+                device_type="cuda" if x.is_cuda else "cpu", enabled=False
+            ):
+                x_mask_fp32 = x_mask.float()
+                stats = self.proj(x.float()) * x_mask_fp32
+                m, logs = torch.split(stats, self.out_channels, dim=1)
+                return m, logs, x_mask_fp32
         stats = self.proj(x) * x_mask
 
         m, logs = torch.split(stats, self.out_channels, dim=1)
@@ -167,9 +177,11 @@ class PosteriorEncoder(torch.nn.Module):
         dilation_rate: int,
         n_layers: int,
         gin_channels: int = 0,
+        fp32_precision_guard: bool = False,
     ):
         super().__init__()
         self.out_channels = out_channels
+        self.fp32_precision_guard = fp32_precision_guard
         self.pre = torch.nn.Conv1d(in_channels, hidden_channels, 1)
         self.enc = WaveNet(
             hidden_channels,
@@ -187,6 +199,16 @@ class PosteriorEncoder(torch.nn.Module):
 
         x = self.pre(x) * x_mask
         x = self.enc(x, x_mask, g=g)
+
+        if self.fp32_precision_guard:
+            with torch.amp.autocast(
+                device_type="cuda" if x.is_cuda else "cpu", enabled=False
+            ):
+                x_mask_fp32 = x_mask.float()
+                stats = self.proj(x.float()) * x_mask_fp32
+                m, logs = torch.split(stats, self.out_channels, dim=1)
+                z = (m + torch.randn_like(m) * torch.exp(logs)) * x_mask_fp32
+                return z, m, logs, x_mask_fp32
 
         stats = self.proj(x) * x_mask
         m, logs = torch.split(stats, self.out_channels, dim=1)

@@ -175,14 +175,16 @@ def detect_disc_version(state_dict: dict, default: str) -> str:
 
 current_dir = os.getcwd()
 
+mixed_fp32_bf16 = False
 try:
     precision = load_config()["precision"]
     if (
-        precision == "bf16"
+        precision in ("bf16", "fp32+bf16")
         and torch.cuda.is_available()
         and torch.cuda.is_bf16_supported()
     ):
         train_dtype = torch.bfloat16
+        mixed_fp32_bf16 = precision == "fp32+bf16"
     elif precision == "fp16" and torch.cuda.is_available():
         train_dtype = torch.float16
     else:
@@ -622,12 +624,14 @@ def run(
         vocoder=effective_vocoder,
         checkpointing=checkpointing,
         randomized=randomized,
+        fp32_precision_guard=mixed_fp32_bf16,
     )
 
     net_d = MultiPeriodDiscriminator(
         config.model.use_spectral_norm,
         checkpointing=checkpointing,
         version=effective_disc_version,
+        fp32_precision_guard=mixed_fp32_bf16,
     )
 
     if torch.cuda.is_available():
@@ -688,7 +692,9 @@ def run(
         else None
     )
 
-    if rank == 0 and train_dtype == torch.bfloat16:
+    if rank == 0 and mixed_fp32_bf16:
+        print("Using Mixed Precision (FP32+BF16) for training.")
+    elif rank == 0 and train_dtype == torch.bfloat16:
         print("Using BFloat16 for training.")
     elif rank == 0 and train_dtype == torch.float16:
         print("Using Float16 for training.")
@@ -992,6 +998,7 @@ def train_and_evaluate(
     use_amp = device.type == "cuda" and (
         train_dtype == torch.bfloat16 or train_dtype == torch.float16
     )
+    amp_device_type = "cuda" if device.type == "cuda" else "cpu"
 
     # Data caching
     if device.type == "cuda" and cache_data_in_gpu:
@@ -1064,7 +1071,10 @@ def train_and_evaluate(
                     y_d_hat_r, y_d_hat_g, _, _ = net_d(
                         wave, y_hat.detach(), return_fmap=False
                     )
-                loss_disc, _, _ = discriminator_loss(y_d_hat_r, y_d_hat_g)
+                with torch.amp.autocast(
+                    device_type=amp_device_type, enabled=False
+                ):
+                    loss_disc, _, _ = discriminator_loss(y_d_hat_r, y_d_hat_g)
                 # Discriminator backward and update
                 optim_d.zero_grad(set_to_none=True)
                 if train_dtype == torch.float16:
@@ -1095,34 +1105,39 @@ def train_and_evaluate(
                 # Generator backward and update
                 _, y_d_hat_g, fmap_r, fmap_g = net_d(wave, y_hat, detach_real=True)
 
-            if multiscale_mel_loss:
-                loss_mel = fn_mel_loss(wave, y_hat) * config.train.c_mel / 3.0
-            else:
-                wave_mel = mel_spectrogram_torch(
-                    wave.float().squeeze(1),
-                    config.data.filter_length,
-                    config.data.n_mel_channels,
-                    config.data.sample_rate,
-                    config.data.hop_length,
-                    config.data.win_length,
-                    config.data.mel_fmin,
-                    config.data.mel_fmax,
-                )
-                y_hat_mel = mel_spectrogram_torch(
-                    y_hat.float().squeeze(1),
-                    config.data.filter_length,
-                    config.data.n_mel_channels,
-                    config.data.sample_rate,
-                    config.data.hop_length,
-                    config.data.win_length,
-                    config.data.mel_fmin,
-                    config.data.mel_fmax,
-                )
-                loss_mel = fn_mel_loss(wave_mel, y_hat_mel) * config.train.c_mel
-            loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask) * config.train.c_kl
-            loss_fm = feature_loss(fmap_r, fmap_g, weights=g_fm_weights)
-            loss_gen, _ = generator_loss(y_d_hat_g, weights=g_adv_weights)
-            loss_gen_all = loss_gen + loss_fm + loss_mel + loss_kl
+            with torch.amp.autocast(device_type=amp_device_type, enabled=False):
+                if multiscale_mel_loss:
+                    loss_mel = (
+                        fn_mel_loss(wave.float(), y_hat.float())
+                        * config.train.c_mel
+                        / 3.0
+                    )
+                else:
+                    wave_mel = mel_spectrogram_torch(
+                        wave.float().squeeze(1),
+                        config.data.filter_length,
+                        config.data.n_mel_channels,
+                        config.data.sample_rate,
+                        config.data.hop_length,
+                        config.data.win_length,
+                        config.data.mel_fmin,
+                        config.data.mel_fmax,
+                    )
+                    y_hat_mel = mel_spectrogram_torch(
+                        y_hat.float().squeeze(1),
+                        config.data.filter_length,
+                        config.data.n_mel_channels,
+                        config.data.sample_rate,
+                        config.data.hop_length,
+                        config.data.win_length,
+                        config.data.mel_fmin,
+                        config.data.mel_fmax,
+                    )
+                    loss_mel = fn_mel_loss(wave_mel, y_hat_mel) * config.train.c_mel
+                loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask) * config.train.c_kl
+                loss_fm = feature_loss(fmap_r, fmap_g, weights=g_fm_weights)
+                loss_gen, _ = generator_loss(y_d_hat_g, weights=g_adv_weights)
+                loss_gen_all = loss_gen + loss_fm + loss_mel + loss_kl
 
             optim_g.zero_grad(set_to_none=True)
             g_step_applied = True

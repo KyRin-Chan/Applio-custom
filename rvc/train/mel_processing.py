@@ -143,6 +143,7 @@ class MultiScaleMelSpectrogramLoss(torch.nn.Module):
     ):
         if wav.device.type == "mps":
             return self.mel_spectrogram(wav.cpu(), n_mels, window_length).to(wav.device)
+        wav = wav.float()
         # IDs for caching
         dtype_device = str(wav.dtype) + "_" + str(wav.device)
         win_dtype_device = str(window_length) + "_" + dtype_device
@@ -185,11 +186,15 @@ class MultiScaleMelSpectrogramLoss(torch.nn.Module):
     def forward(
         self, real: torch.Tensor, fake: torch.Tensor
     ):  # real: torch(B, 1, T) , fake: torch(B, 1, T)
-        loss = 0.0
-        for p in self.stft_params:
-            real_mels = self.mel_spectrogram(real, *p)
-            fake_mels = self.mel_spectrogram(fake, *p)
-            real_logmels = torch.log(real_mels.clamp(min=1e-5)) / self.log_base
-            fake_logmels = torch.log(fake_mels.clamp(min=1e-5)) / self.log_base
-            loss += self.loss_fn(real_logmels, fake_logmels)
-        return loss
+        device_type = "cuda" if real.is_cuda else "cpu"
+        with torch.amp.autocast(device_type=device_type, enabled=False):
+            real = real.float()
+            fake = fake.float()
+            loss = 0.0
+            for p in self.stft_params:
+                real_mels = self.mel_spectrogram(real, *p)
+                fake_mels = self.mel_spectrogram(fake, *p)
+                real_logmels = torch.log(real_mels.clamp(min=1e-5)) / self.log_base
+                fake_logmels = torch.log(fake_mels.clamp(min=1e-5)) / self.log_base
+                loss += self.loss_fn(real_logmels, fake_logmels)
+            return loss
