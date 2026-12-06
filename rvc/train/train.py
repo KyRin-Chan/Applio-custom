@@ -50,11 +50,13 @@ from rvc.train.utils import (
     AsyncTrainIO,
     HParams,
     build_checkpoint_snapshot,
+    estimate_dataset_median_f0,
     latest_checkpoint_path,
     load_checkpoint,
     load_wav_to_torch,
     plot_spectrogram_to_numpy,
     save_checkpoint,
+    shift_reference_pitch,
     snapshot_to_cpu,
     summarize,
     write_checkpoint_snapshot,
@@ -856,12 +858,34 @@ def run(
         phone = np.repeat(phone, 2, axis=0)[:max_ref_frames]
         phone_lengths = torch.LongTensor([phone.shape[0]]).to(device)
         phone = torch.FloatTensor(phone).unsqueeze(0).to(device)
-        pitch = np.load(os.path.join(get_logs_dir(), "reference", "pitch_coarse.npy"))
+        pitch_raw = np.load(
+            os.path.join(get_logs_dir(), "reference", "pitch_coarse.npy")
+        )[:-1][: phone.shape[1]]
+        pitchf_raw = np.load(
+            os.path.join(get_logs_dir(), "reference", "pitch_fine.npy")
+        )[:-1][: phone.shape[1]]
+        target_median_f0 = (
+            estimate_dataset_median_f0(
+                train_dataset.audiopaths_and_text, target_sid=0
+            )
+            if rank == 0
+            else None
+        )
+        if target_median_f0 is not None:
+            pitch_np, pitchf_np, shift_semitones, ref_median_f0 = (
+                shift_reference_pitch(pitchf_raw, target_median_f0)
+            )
+            if ref_median_f0 is not None:
+                print(
+                    f"Auto-shifted reference F0 for validation: "
+                    f"{ref_median_f0:.1f} Hz -> {target_median_f0:.1f} Hz "
+                    f"({shift_semitones:+.2f} semitones)"
+                )
+        else:
+            pitch_np, pitchf_np = pitch_raw, pitchf_raw
         # removed last frame to match features
-        pitch = torch.LongTensor(pitch[:-1][: phone.shape[1]]).unsqueeze(0).to(device)
-        pitchf = np.load(os.path.join(get_logs_dir(), "reference", "pitch_fine.npy"))
-        # removed last frame to match features
-        pitchf = torch.FloatTensor(pitchf[:-1][: phone.shape[1]]).unsqueeze(0).to(device)
+        pitch = torch.LongTensor(pitch_np).unsqueeze(0).to(device)
+        pitchf = torch.FloatTensor(pitchf_np).unsqueeze(0).to(device)
         sid = torch.LongTensor([0]).to(device)
         reference = (
             phone,

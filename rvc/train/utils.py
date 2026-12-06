@@ -389,6 +389,97 @@ def load_filepaths_and_text(filename, split="|"):
         return [line.strip().split(split) for line in f]
 
 
+def coarse_f0_from_fine(f0, f0_bin=256, f0_min=50.0, f0_max=1100.0):
+    """Convert fine F0 values (Hz) into quantized coarse F0 bucket indices."""
+    f0_arr = np.asarray(f0, dtype=np.float64)
+    f0_mel_min = 1127.0 * np.log(1.0 + f0_min / 700.0)
+    f0_mel_max = 1127.0 * np.log(1.0 + f0_max / 700.0)
+    f0_mel = 1127.0 * np.log(1.0 + np.maximum(f0_arr, 0.0) / 700.0)
+    f0_mel = np.clip(
+        (f0_mel - f0_mel_min) * (f0_bin - 2) / (f0_mel_max - f0_mel_min) + 1.0,
+        1.0,
+        float(f0_bin - 1),
+    )
+    return np.rint(f0_mel).astype(np.int64)
+
+
+def estimate_dataset_median_f0(
+    audiopaths_and_text, target_sid=0, max_files=256, f0_min=50.0, f0_max=1100.0
+):
+    """Estimate the median voiced F0 (Hz) of a speaker's dataset entries."""
+    target_sid_str = str(target_sid)
+    sid_paths = []
+    fallback_paths = []
+    seen_sid = set()
+    seen_fallback = set()
+
+    for entry in audiopaths_and_text:
+        if len(entry) < 5:
+            continue
+        pitchf_path = entry[3]
+        sid_str = str(entry[4]).strip()
+        if "mute" in os.path.basename(pitchf_path).lower():
+            continue
+        if pitchf_path not in seen_fallback:
+            seen_fallback.add(pitchf_path)
+            fallback_paths.append(pitchf_path)
+        if sid_str == target_sid_str and pitchf_path not in seen_sid:
+            seen_sid.add(pitchf_path)
+            sid_paths.append(pitchf_path)
+
+    paths = sid_paths if sid_paths else fallback_paths
+    if not paths:
+        return None
+
+    if len(paths) > max_files:
+        indices = np.linspace(0, len(paths) - 1, max_files, dtype=int)
+        paths = [paths[idx] for idx in indices]
+
+    voiced_chunks = []
+    for path in paths:
+        if not os.path.isfile(path):
+            continue
+        try:
+            arr = np.load(path)
+        except (OSError, ValueError):
+            continue
+        voiced = arr[(arr >= f0_min) & (arr <= f0_max)]
+        if voiced.size > 0:
+            voiced_chunks.append(voiced)
+
+    if not voiced_chunks:
+        return None
+    return float(np.median(np.concatenate(voiced_chunks)))
+
+
+def shift_reference_pitch(
+    pitch_fine, target_median_f0, max_semitones=18.0, f0_min=50.0, f0_max=1100.0
+):
+    """Shift voiced reference F0 toward target_median_f0 and recompute coarse F0."""
+    shifted_fine = np.array(pitch_fine, dtype=np.float32, copy=True)
+    voiced = shifted_fine[(shifted_fine >= f0_min) & (shifted_fine <= f0_max)]
+    if target_median_f0 is None or target_median_f0 <= 0 or voiced.size == 0:
+        return (
+            coarse_f0_from_fine(shifted_fine, f0_min=f0_min, f0_max=f0_max),
+            shifted_fine,
+            0.0,
+            None,
+        )
+
+    ref_median = float(np.median(voiced))
+    semitones = float(
+        np.clip(
+            12.0 * np.log2(target_median_f0 / ref_median),
+            -max_semitones,
+            max_semitones,
+        )
+    )
+    scale = float(2.0 ** (semitones / 12.0))
+    shifted_fine[shifted_fine > 0] *= scale
+    shifted_coarse = coarse_f0_from_fine(shifted_fine, f0_min=f0_min, f0_max=f0_max)
+    return shifted_coarse, shifted_fine, semitones, ref_median
+
+
 class HParams:
     """
     A class for storing and accessing hyperparameters.
