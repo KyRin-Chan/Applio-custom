@@ -4,6 +4,7 @@ set -euo pipefail
 # ==============================================================================
 # Personal Cloud GPU On-start Script for Applio-custom
 # - Auto-detects already-deployed environments for fast container stop/start
+# - Automatic retry with backoff for network downloads, installs & startup
 # - Global uv install (/usr/local/bin)
 # - Reuses container PyTorch/CUDA (--system-site-packages) with auto fallback
 #   to standalone Python 3.12 + CUDA wheel (cu128 / cu126 / cu121)
@@ -14,6 +15,7 @@ set -euo pipefail
 
 export DEBIAN_FRONTEND="${DEBIAN_FRONTEND:-noninteractive}"
 export UV_LINK_MODE="${UV_LINK_MODE:-copy}"
+export UV_HTTP_TIMEOUT="${UV_HTTP_TIMEOUT:-120}"
 export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
 
 APPLIO_REPO="${APPLIO_REPO:-https://github.com/KyRin-Chan/Applio-custom.git}"
@@ -29,6 +31,20 @@ PRE_DOWNLOAD_HPA_RMVPE="${PRE_DOWNLOAD_HPA_RMVPE:-1}"
 PRE_DOWNLOAD_HIFIGAN="${PRE_DOWNLOAD_HIFIGAN:-1}"
 AUTO_UPDATE_REPO="${AUTO_UPDATE_REPO:-0}"
 FORCE_REINSTALL="${FORCE_REINSTALL:-0}"
+MAX_RETRIES="${MAX_RETRIES:-3}"
+RETRY_DELAY="${RETRY_DELAY:-5}"
+START_RETRIES="${START_RETRIES:-2}"
+
+if ! [[ "$MAX_RETRIES" =~ ^[0-9]+$ ]] || (( MAX_RETRIES < 1 )); then
+  MAX_RETRIES=3
+fi
+if ! [[ "$RETRY_DELAY" =~ ^[0-9]+$ ]] || (( RETRY_DELAY < 1 )); then
+  RETRY_DELAY=5
+fi
+if ! [[ "$START_RETRIES" =~ ^[0-9]+$ ]] || (( START_RETRIES < 1 )); then
+  START_RETRIES=2
+fi
+STRICT_PIP_RETRIES=$(( MAX_RETRIES < 2 ? MAX_RETRIES : 2 ))
 
 ACCESS_INFO_FILE="${ACCESS_INFO_FILE:-/workspace/access_info.txt}"
 APPLIO_LOG="${APPLIO_LOG:-/workspace/applio.log}"
@@ -42,6 +58,43 @@ SMOKE_IMPORTS="import torch, torchaudio, onnxruntime, gradio, faiss, librosa, so
 
 log() {
   printf '[start_panel] %s\n' "$*"
+}
+
+retry_cmd() {
+  local max_attempts="$1"
+  local base_delay="$2"
+  local desc="$3"
+  shift 3
+
+  if ! [[ "$max_attempts" =~ ^[0-9]+$ ]] || (( max_attempts < 1 )); then
+    max_attempts=1
+  fi
+  if ! [[ "$base_delay" =~ ^[0-9]+$ ]] || (( base_delay < 1 )); then
+    base_delay=5
+  fi
+
+  local attempt=1
+  local rc=0
+  while true; do
+    if "$@"; then
+      return 0
+    else
+      rc=$?
+    fi
+
+    if (( attempt >= max_attempts )); then
+      log "ERROR: ${desc} failed after ${attempt}/${max_attempts} attempts (exit code ${rc})."
+      return "$rc"
+    fi
+
+    local sleep_sec=$(( base_delay * attempt ))
+    if (( sleep_sec > 30 )); then
+      sleep_sec=30
+    fi
+    log "Warning: ${desc} failed (attempt ${attempt}/${max_attempts}, exit code ${rc}); retrying in ${sleep_sec}s..."
+    sleep "$sleep_sec"
+    attempt=$(( attempt + 1 ))
+  done
 }
 
 stop_pid_file() {
@@ -118,7 +171,9 @@ write_deploy_marker() {
 
 update_repo_if_exists() {
   log "Updating repository in $APPLIO_DIR (branch: $APPLIO_BRANCH)..."
-  if git -C "$APPLIO_DIR" fetch origin "$APPLIO_BRANCH" && git -C "$APPLIO_DIR" checkout "$APPLIO_BRANCH"; then
+  if retry_cmd "$MAX_RETRIES" "$RETRY_DELAY" "git fetch origin/$APPLIO_BRANCH" \
+    git -C "$APPLIO_DIR" fetch origin "$APPLIO_BRANCH" && \
+    git -C "$APPLIO_DIR" checkout "$APPLIO_BRANCH"; then
     git -C "$APPLIO_DIR" pull --ff-only origin "$APPLIO_BRANCH" || \
       log "Warning: git pull --ff-only skipped (local modifications present)."
   else
@@ -228,17 +283,30 @@ done
 
 if [[ "$NEED_APT" -eq 1 ]]; then
   log "Installing missing OS packages..."
-  apt-get update -qq
-  apt-get install -y -qq --no-install-recommends \
-    git curl ca-certificates ffmpeg g++ libportaudio2 libgl1 libglib2.0-0
+  install_apt_packages() {
+    apt-get -o Acquire::Retries=3 update -qq && \
+    apt-get -o Acquire::Retries=3 install -y -qq --no-install-recommends \
+      git curl ca-certificates ffmpeg g++ libportaudio2 libgl1 libglib2.0-0
+  }
+  retry_cmd "$MAX_RETRIES" "$RETRY_DELAY" "apt-get install OS packages" install_apt_packages
   rm -rf /var/lib/apt/lists/*
 fi
 
 # 3. Ensure uv is installed globally in /usr/local/bin
 if ! command -v uv >/dev/null 2>&1; then
   log "Installing uv globally to /usr/local/bin..."
-  UV_INSTALL_DIR="/usr/local/bin" UV_UNMANAGED_INSTALL="/usr/local/bin" \
-    sh -c 'curl -LsSf https://astral.sh/uv/install.sh | sh'
+  install_uv() {
+    local tmp_script rc=0
+    tmp_script="$(mktemp)" || return 1
+    if curl -fsSL --connect-timeout 15 --max-time 120 "https://astral.sh/uv/install.sh" -o "$tmp_script"; then
+      UV_INSTALL_DIR="/usr/local/bin" UV_UNMANAGED_INSTALL="/usr/local/bin" sh "$tmp_script" || rc=$?
+    else
+      rc=$?
+    fi
+    rm -f "$tmp_script"
+    return "$rc"
+  }
+  retry_cmd "$MAX_RETRIES" "$RETRY_DELAY" "install uv" install_uv
   if [[ ! -x /usr/local/bin/uv && -x "$HOME/.local/bin/uv" ]]; then
     ln -sf "$HOME/.local/bin/uv" /usr/local/bin/uv
   fi
@@ -247,9 +315,20 @@ fi
 # 4. Ensure cloudflared is installed
 if ! command -v cloudflared >/dev/null 2>&1; then
   log "Installing cloudflared..."
-  curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" \
-    -o /usr/local/bin/cloudflared
-  chmod +x /usr/local/bin/cloudflared
+  install_cloudflared() {
+    local tmp_bin="/usr/local/bin/cloudflared.tmp.$$"
+    local rc=0
+    if curl -fsSL --connect-timeout 15 --max-time 180 \
+      "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" \
+      -o "$tmp_bin"; then
+      chmod +x "$tmp_bin" && mv -f "$tmp_bin" /usr/local/bin/cloudflared || rc=$?
+    else
+      rc=$?
+    fi
+    rm -f "$tmp_bin"
+    return "$rc"
+  }
+  retry_cmd "$MAX_RETRIES" "$RETRY_DELAY" "download cloudflared" install_cloudflared
 fi
 
 # 5. Clone or safely update Applio-custom repository
@@ -260,8 +339,11 @@ if [[ -d "$APPLIO_DIR/.git" ]]; then
   fi
 else
   log "Cloning $APPLIO_REPO ($APPLIO_BRANCH) into $APPLIO_DIR..."
-  rm -rf "$APPLIO_DIR"
-  git clone --depth 1 -b "$APPLIO_BRANCH" "$APPLIO_REPO" "$APPLIO_DIR"
+  clone_repo() {
+    rm -rf "$APPLIO_DIR" && \
+    git clone --depth 1 -b "$APPLIO_BRANCH" "$APPLIO_REPO" "$APPLIO_DIR"
+  }
+  retry_cmd "$MAX_RETRIES" "$RETRY_DELAY" "git clone $APPLIO_REPO" clone_repo
 fi
 
 cd "$APPLIO_DIR"
@@ -400,10 +482,11 @@ if [[ "$USING_SYSTEM_TORCH" -eq 1 ]]; then
     if [[ -z "$SYS_TORCHAUDIO_VER" ]]; then
       TORCH_BASE_VER="${SYS_TORCH_VER%%+*}"
       log "Container lacks torchaudio; installing torchaudio==${TORCH_BASE_VER} (--no-deps) from ${SYS_CUDA_TAG}..."
-      uv pip install "torchaudio==${TORCH_BASE_VER}" \
-        --no-deps \
-        --index-url "https://download.pytorch.org/whl/${SYS_CUDA_TAG}" \
-        --python "$VENV_PY"
+      retry_cmd "$MAX_RETRIES" "$RETRY_DELAY" "install torchaudio==${TORCH_BASE_VER}" \
+        uv pip install "torchaudio==${TORCH_BASE_VER}" \
+          --no-deps \
+          --index-url "https://download.pytorch.org/whl/${SYS_CUDA_TAG}" \
+          --python "$VENV_PY"
       SYS_TORCHAUDIO_VER="$("$VENV_PY" -c "import importlib.metadata as m; print(m.version('torchaudio'))")"
     fi
 
@@ -427,16 +510,18 @@ if [[ "$USING_SYSTEM_TORCH" -eq 1 ]]; then
       relax_numpy_pin "$FILTERED_REQ"
     fi
 
-    if ! uv pip install -r "$FILTERED_REQ" -c "$CONSTRAINTS_FILE" \
-      --extra-index-url "https://download.pytorch.org/whl/${SYS_CUDA_TAG}" \
-      --index-strategy unsafe-best-match \
-      --python "$VENV_PY"; then
-      log "Strict pins conflicted with container environment; relaxing exact pins and retrying..."
-      relax_exact_pins "$FILTERED_REQ"
+    if ! retry_cmd "$STRICT_PIP_RETRIES" "$RETRY_DELAY" "uv pip install (system torch strict pins)" \
       uv pip install -r "$FILTERED_REQ" -c "$CONSTRAINTS_FILE" \
         --extra-index-url "https://download.pytorch.org/whl/${SYS_CUDA_TAG}" \
         --index-strategy unsafe-best-match \
-        --python "$VENV_PY"
+        --python "$VENV_PY"; then
+      log "Strict pins conflicted with container environment; relaxing exact pins and retrying..."
+      relax_exact_pins "$FILTERED_REQ"
+      retry_cmd "$MAX_RETRIES" "$RETRY_DELAY" "uv pip install (system torch relaxed pins)" \
+        uv pip install -r "$FILTERED_REQ" -c "$CONSTRAINTS_FILE" \
+          --extra-index-url "https://download.pytorch.org/whl/${SYS_CUDA_TAG}" \
+          --index-strategy unsafe-best-match \
+          --python "$VENV_PY"
     fi
 
     rm -rf "$TMP_DIR"
@@ -453,8 +538,11 @@ else
   if [[ ! -x "$VENV_PY" ]] || \
      { [[ -f "$APPLIO_DIR/.venv/pyvenv.cfg" ]] && grep -q 'include-system-site-packages = true' "$APPLIO_DIR/.venv/pyvenv.cfg"; }; then
     log "Creating standalone Python 3.12 virtual environment..."
-    rm -rf "$APPLIO_DIR/.venv"
-    uv venv .venv --python 3.12 --seed
+    create_standalone_venv() {
+      rm -rf "$APPLIO_DIR/.venv" && \
+      uv venv .venv --python 3.12 --seed
+    }
+    retry_cmd "$MAX_RETRIES" "$RETRY_DELAY" "create standalone Python 3.12 venv" create_standalone_venv
   fi
 
   if [[ -f "$MARKER_FILE" ]] && ! "$VENV_PY" -c "$SMOKE_IMPORTS" >/dev/null 2>&1; then
@@ -465,16 +553,18 @@ else
   if [[ "$FORCE_REINSTALL" == "1" || ! -f "$MARKER_FILE" ]]; then
     log "Installing Python dependencies for $CUDA_TAG..."
     if [[ "$CUDA_TAG" == "cu128" || "$CUDA_TAG" == "cu126" ]]; then
-      uv pip install -r requirements.txt \
-        --extra-index-url "https://download.pytorch.org/whl/${CUDA_TAG}" \
-        --index-strategy unsafe-best-match \
-        --python "$VENV_PY"
+      retry_cmd "$MAX_RETRIES" "$RETRY_DELAY" "uv pip install ($CUDA_TAG)" \
+        uv pip install -r requirements.txt \
+          --extra-index-url "https://download.pytorch.org/whl/${CUDA_TAG}" \
+          --index-strategy unsafe-best-match \
+          --python "$VENV_PY"
     else
       # cu121 path (compatible with Max CUDA 12.2 / 30-series hosts)
-      uv pip install \
-        "torch==2.5.1" "torchaudio==2.5.1" \
-        --index-url "https://download.pytorch.org/whl/cu121" \
-        --python "$VENV_PY"
+      retry_cmd "$MAX_RETRIES" "$RETRY_DELAY" "uv pip install torch/torchaudio (cu121)" \
+        uv pip install \
+          "torch==2.5.1" "torchaudio==2.5.1" \
+          --index-url "https://download.pytorch.org/whl/cu121" \
+          --python "$VENV_PY"
 
       TMP_DIR="$(mktemp -d)"
       CONSTRAINTS_FILE="$TMP_DIR/constraints.txt"
@@ -485,16 +575,18 @@ else
       # Let uv handle PEP 508 markers (; sys_platform != "win32") natively
       build_filtered_requirements "$FILTERED_REQ"
 
-      if ! uv pip install -r "$FILTERED_REQ" -c "$CONSTRAINTS_FILE" \
-        --extra-index-url "https://download.pytorch.org/whl/cu121" \
-        --index-strategy unsafe-best-match \
-        --python "$VENV_PY"; then
-        log "Strict pins conflicted with torch==2.5.1; relaxing exact pins and retrying..."
-        relax_exact_pins "$FILTERED_REQ"
+      if ! retry_cmd "$STRICT_PIP_RETRIES" "$RETRY_DELAY" "uv pip install (cu121 strict pins)" \
         uv pip install -r "$FILTERED_REQ" -c "$CONSTRAINTS_FILE" \
           --extra-index-url "https://download.pytorch.org/whl/cu121" \
           --index-strategy unsafe-best-match \
-          --python "$VENV_PY"
+          --python "$VENV_PY"; then
+        log "Strict pins conflicted with torch==2.5.1; relaxing exact pins and retrying..."
+        relax_exact_pins "$FILTERED_REQ"
+        retry_cmd "$MAX_RETRIES" "$RETRY_DELAY" "uv pip install (cu121 relaxed pins)" \
+          uv pip install -r "$FILTERED_REQ" -c "$CONSTRAINTS_FILE" \
+            --extra-index-url "https://download.pytorch.org/whl/cu121" \
+            --index-strategy unsafe-best-match \
+            --python "$VENV_PY"
       fi
 
       rm -rf "$TMP_DIR"
@@ -516,14 +608,21 @@ if [[ "$PRE_DOWNLOAD_HIFIGAN" == "1" ]]; then
   PREREQ_ARGS+=("--pretraineds-hifigan")
 fi
 log "Running Applio prerequisites (${PREREQ_ARGS[*]})..."
-"$VENV_PY" core.py prerequisites "${PREREQ_ARGS[@]}"
+retry_cmd "$MAX_RETRIES" "$RETRY_DELAY" "download Applio prerequisites" \
+  "$VENV_PY" core.py prerequisites "${PREREQ_ARGS[@]}"
 
 if [[ "$PRE_DOWNLOAD_HPA_RMVPE" == "1" ]]; then
   HPA_PATH="$APPLIO_DIR/rvc/models/predictors/hpa-v4.pt"
   if [[ ! -s "$HPA_PATH" ]]; then
     log "Pre-downloading HPA-RMVPE v4 (hpa-v4.pt)..."
-    mkdir -p "$(dirname "$HPA_PATH")"
-    "$VENV_PY" -c "from rvc.lib.predictors.f0 import ensure_hpa_rmvpe_model; ensure_hpa_rmvpe_model('hpa-v4.pt')"
+    download_hpa_rmvpe() {
+      local target_path="$1"
+      mkdir -p "$(dirname "$target_path")" && \
+      "$VENV_PY" -c "from rvc.lib.predictors.f0 import ensure_hpa_rmvpe_model; ensure_hpa_rmvpe_model('hpa-v4.pt')" && \
+      [[ -s "$target_path" ]]
+    }
+    retry_cmd "$MAX_RETRIES" "$RETRY_DELAY" "download HPA-RMVPE v4 (hpa-v4.pt)" \
+      download_hpa_rmvpe "$HPA_PATH"
   else
     log "hpa-v4.pt already present, skipping download."
   fi
@@ -541,26 +640,45 @@ pkill -f 'app\.[p]y --server-name' >/dev/null 2>&1 || true
 pkill -f '[c]loudflared tunnel' >/dev/null 2>&1 || true
 sleep 1
 
-log "Starting Applio WebUI on ${APPLIO_SERVER_NAME}:${APPLIO_PORT}..."
-: > "$APPLIO_LOG"
-nohup "$VENV_PY" app.py --server-name "$APPLIO_SERVER_NAME" --port "$APPLIO_PORT" > "$APPLIO_LOG" 2>&1 &
-APPLIO_PID=$!
-echo "$APPLIO_PID" > "$APPLIO_PID_FILE"
-
-# Wait up to 90s for HTTP readiness (Gradio may return 200, 302, or 401 when auth is enabled)
 READY=0
-for _ in $(seq 1 45); do
-  if ! kill -0 "$APPLIO_PID" >/dev/null 2>&1; then
-    log "ERROR: Applio process exited early. Tail of $APPLIO_LOG:"
+HTTP_CODE=""
+APPLIO_PID=""
+for (( start_attempt=1; start_attempt<=START_RETRIES; start_attempt++ )); do
+  log "Starting Applio WebUI on ${APPLIO_SERVER_NAME}:${APPLIO_PORT} (attempt ${start_attempt}/${START_RETRIES})..."
+  : > "$APPLIO_LOG"
+  nohup "$VENV_PY" app.py --server-name "$APPLIO_SERVER_NAME" --port "$APPLIO_PORT" > "$APPLIO_LOG" 2>&1 &
+  APPLIO_PID=$!
+  echo "$APPLIO_PID" > "$APPLIO_PID_FILE"
+
+  # Wait up to 90s for HTTP readiness (Gradio may return 200, 302, or 401 when auth is enabled)
+  READY=0
+  EXITED_EARLY=0
+  for _ in $(seq 1 45); do
+    if ! kill -0 "$APPLIO_PID" >/dev/null 2>&1; then
+      EXITED_EARLY=1
+      break
+    fi
+    HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${APPLIO_PORT}/" || true)"
+    if [[ "$HTTP_CODE" == "200" || "$HTTP_CODE" == "302" || "$HTTP_CODE" == "401" ]]; then
+      READY=1
+      break
+    fi
+    sleep 2
+  done
+
+  if [[ "$EXITED_EARLY" -eq 1 ]]; then
+    log "Tail of $APPLIO_LOG:"
     tail -n 30 "$APPLIO_LOG" || true
+    rm -f "$APPLIO_PID_FILE"
+    if (( start_attempt < START_RETRIES )); then
+      log "Warning: Applio process exited early; retrying startup in ${RETRY_DELAY}s..."
+      sleep "$RETRY_DELAY"
+      continue
+    fi
+    log "ERROR: Applio process exited early after ${START_RETRIES} startup attempts."
     exit 1
   fi
-  HTTP_CODE="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${APPLIO_PORT}/" || true)"
-  if [[ "$HTTP_CODE" == "200" || "$HTTP_CODE" == "302" || "$HTTP_CODE" == "401" ]]; then
-    READY=1
-    break
-  fi
-  sleep 2
+  break
 done
 if [[ "$READY" -eq 1 ]]; then
   log "Applio WebUI is responding on port ${APPLIO_PORT} (HTTP ${HTTP_CODE})."
@@ -572,23 +690,67 @@ TUNNEL_MODE=""
 ACCESS_URL=""
 if [[ -n "$CF_TUNNEL_TOKEN" ]]; then
   TUNNEL_MODE="Cloudflare Named Tunnel (CF_TUNNEL_TOKEN)"
-  log "Starting Cloudflare Named Tunnel..."
-  : > "$CF_LOG"
-  nohup cloudflared tunnel --no-autoupdate run --token "$CF_TUNNEL_TOKEN" > "$CF_LOG" 2>&1 &
-  echo "$!" > "$CF_PID_FILE"
+  CF_STARTED=0
+  for (( cf_attempt=1; cf_attempt<=MAX_RETRIES; cf_attempt++ )); do
+    stop_pid_file "$CF_PID_FILE"
+    log "Starting Cloudflare Named Tunnel (attempt ${cf_attempt}/${MAX_RETRIES})..."
+    : > "$CF_LOG"
+    nohup cloudflared tunnel --no-autoupdate run --token "$CF_TUNNEL_TOKEN" > "$CF_LOG" 2>&1 &
+    CF_PID=$!
+    echo "$CF_PID" > "$CF_PID_FILE"
+    sleep 3
+    if kill -0 "$CF_PID" >/dev/null 2>&1; then
+      CF_STARTED=1
+      break
+    fi
+    log "Warning: Cloudflare Named Tunnel exited early (attempt ${cf_attempt}/${MAX_RETRIES}). Tail of $CF_LOG:"
+    tail -n 20 "$CF_LOG" || true
+    rm -f "$CF_PID_FILE"
+    if (( cf_attempt < MAX_RETRIES )); then
+      cf_sleep=$(( RETRY_DELAY * cf_attempt ))
+      if (( cf_sleep > 30 )); then
+        cf_sleep=30
+      fi
+      log "Retrying Cloudflare Named Tunnel in ${cf_sleep}s..."
+      sleep "$cf_sleep"
+    fi
+  done
+  if [[ "$CF_STARTED" -eq 0 ]]; then
+    log "Warning: Cloudflare Named Tunnel failed to stay running after ${MAX_RETRIES} attempts; check $CF_LOG."
+  fi
   ACCESS_URL="Configured custom domain in Cloudflare Zero Trust Tunnel"
 else
   TUNNEL_MODE="Cloudflare Quick Tunnel (trycloudflare.com)"
-  log "Starting Cloudflare Quick Tunnel -> http://127.0.0.1:${APPLIO_PORT}..."
-  : > "$CF_LOG"
-  nohup cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:${APPLIO_PORT}" > "$CF_LOG" 2>&1 &
-  echo "$!" > "$CF_PID_FILE"
-  for _ in $(seq 1 15); do
-    ACCESS_URL="$(grep -Eo 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' "$CF_LOG" | head -n 1 || true)"
+  for (( cf_attempt=1; cf_attempt<=MAX_RETRIES; cf_attempt++ )); do
+    stop_pid_file "$CF_PID_FILE"
+    log "Starting Cloudflare Quick Tunnel -> http://127.0.0.1:${APPLIO_PORT} (attempt ${cf_attempt}/${MAX_RETRIES})..."
+    : > "$CF_LOG"
+    nohup cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:${APPLIO_PORT}" > "$CF_LOG" 2>&1 &
+    CF_PID=$!
+    echo "$CF_PID" > "$CF_PID_FILE"
+    for _ in $(seq 1 15); do
+      ACCESS_URL="$(grep -Eo 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' "$CF_LOG" | head -n 1 || true)"
+      if [[ -n "$ACCESS_URL" ]]; then
+        break
+      fi
+      if ! kill -0 "$CF_PID" >/dev/null 2>&1; then
+        log "Warning: cloudflared Quick Tunnel exited early (attempt ${cf_attempt}/${MAX_RETRIES})."
+        break
+      fi
+      sleep 2
+    done
     if [[ -n "$ACCESS_URL" ]]; then
       break
     fi
-    sleep 2
+    if (( cf_attempt < MAX_RETRIES )); then
+      cf_sleep=$(( RETRY_DELAY * cf_attempt ))
+      if (( cf_sleep > 30 )); then
+        cf_sleep=30
+      fi
+      log "Warning: Quick Tunnel URL not obtained (attempt ${cf_attempt}/${MAX_RETRIES}); retrying in ${cf_sleep}s..."
+      stop_pid_file "$CF_PID_FILE"
+      sleep "$cf_sleep"
+    fi
   done
   if [[ -z "$ACCESS_URL" ]]; then
     ACCESS_URL="(Pending - inspect $CF_LOG)"
