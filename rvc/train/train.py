@@ -91,7 +91,7 @@ checkpointing = _strtobool(sys.argv[14])
 
 def _parse_extra_train_args(argv):
     parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("--multiscale-mel-loss", type=_strtobool, default=True)
+    parser.add_argument("--multiscale-mel-loss", type=_strtobool, default=False)
     parser.add_argument("--use-cosine-lr", type=_strtobool, default=True)
     parser.add_argument("--warmup-epochs", type=int, default=2)
     parser.add_argument("--cosine-eta-min", type=float, default=1e-5)

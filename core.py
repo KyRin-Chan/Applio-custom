@@ -513,7 +513,7 @@ def run_train_script(
     vocoder: str = "HiFi-GAN",
     checkpointing: bool = False,
     shutdown_check: bool = False,
-    multiscale_mel_loss: bool = True,
+    multiscale_mel_loss: bool = False,
     use_cosine_lr: bool = True,
     warmup_epochs: int = 2,
     cosine_eta_min: float = 1e-5,
@@ -1176,7 +1176,7 @@ def extract(**kwargs):
 @click.option(
     "--total-epoch",
     type=click.IntRange(1, 10000),
-    default=1000,
+    default=160,
     help="Total number of training epochs.",
 )
 @click.option(
@@ -1225,7 +1225,7 @@ def extract(**kwargs):
 )
 @click.option(
     "--multiscale-mel-loss/--no-multiscale-mel-loss",
-    default=True,
+    default=False,
     help="Enable Multi-Scale Mel Spectrogram loss.",
 )
 @click.option(
