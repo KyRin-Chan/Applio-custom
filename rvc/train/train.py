@@ -715,19 +715,32 @@ def run(
     # Load checkpoint if available
     scaler_dict = {}
     resumed_from_ckpt = False
-    try:
-        print("Starting training...", flush=True)
-        _, _, _, epoch_str, scaler_dict = load_checkpoint(
-            latest_checkpoint_path(experiment_dir, "D_*.pth"), net_d, optim_d
+    print("Starting training...", flush=True)
+    if resume_d_path and resume_g_path:
+        try:
+            _, _, _, epoch_str, scaler_dict = load_checkpoint(
+                resume_d_path, net_d, optim_d
+            )
+            _, _, _, epoch_str, _ = load_checkpoint(
+                resume_g_path, net_g, optim_g, ema=ema_g
+            )
+            epoch_str += 1
+            global_step = (epoch_str - 1) * len(train_loader)
+            resumed_from_ckpt = True
+        except Exception as e:
+            print(
+                f"Error: Failed to resume from checkpoint (G='{resume_g_path}', D='{resume_d_path}'): {e}",
+                flush=True,
+            )
+            sys.exit(1)
+    elif resume_d_path or resume_g_path:
+        print(
+            f"Error: Incomplete checkpoint pair for resume (G='{resume_g_path}', D='{resume_d_path}'). "
+            "Enable 'Fresh Training' (cleanup) or restore both G and D checkpoints.",
+            flush=True,
         )
-        _, _, _, epoch_str, _ = load_checkpoint(
-            latest_checkpoint_path(experiment_dir, "G_*.pth"), net_g, optim_g, ema=ema_g
-        )
-        epoch_str += 1
-        global_step = (epoch_str - 1) * len(train_loader)
-        resumed_from_ckpt = True
-
-    except Exception as e:
+        sys.exit(1)
+    else:
         epoch_str = 1
         global_step = 0
 
@@ -741,12 +754,40 @@ def run(
                 print(
                     f"Overriding the pretrain speaker embedding size to {spk_dim} speakers."
                 )
-                if hasattr(net_g, "module"):
-                    ckpt["emb_g.weight"] = net_g.module.emb_g.weight.detach().clone()
-                    net_g.module.load_state_dict(ckpt)
+                raw_g = net_g.module if hasattr(net_g, "module") else net_g
+                target_emb = raw_g.emb_g.weight
+                pretrain_emb = ckpt.get("emb_g.weight")
+                if (
+                    isinstance(pretrain_emb, torch.Tensor)
+                    and pretrain_emb.ndim == 2
+                    and pretrain_emb.shape[1] == target_emb.shape[1]
+                    and pretrain_emb.shape[0] > 0
+                ):
+                    if spk_dim == 1:
+                        ckpt["emb_g.weight"] = (
+                            pretrain_emb.float()
+                            .mean(dim=0, keepdim=True)
+                            .to(dtype=target_emb.dtype)
+                        )
+                    elif spk_dim <= pretrain_emb.shape[0]:
+                        ckpt["emb_g.weight"] = (
+                            pretrain_emb[:spk_dim].to(dtype=target_emb.dtype).clone()
+                        )
+                    else:
+                        mean_emb = pretrain_emb.float().mean(dim=0, keepdim=True)
+                        std_emb = pretrain_emb.float().std(
+                            dim=0, keepdim=True, unbiased=False
+                        )
+                        new_emb = mean_emb.repeat(spk_dim, 1)
+                        new_emb[: pretrain_emb.shape[0]] = pretrain_emb.float()
+                        extra = spk_dim - pretrain_emb.shape[0]
+                        new_emb[pretrain_emb.shape[0] :] += (
+                            torch.randn(extra, pretrain_emb.shape[1]) * std_emb * 1e-3
+                        )
+                        ckpt["emb_g.weight"] = new_emb.to(dtype=target_emb.dtype)
                 else:
-                    ckpt["emb_g.weight"] = net_g.emb_g.weight.detach().clone()
-                    net_g.load_state_dict(ckpt)
+                    ckpt["emb_g.weight"] = target_emb.detach().clone()
+                raw_g.load_state_dict(ckpt)
                 del ckpt
             except Exception as e:
                 print(
@@ -872,7 +913,7 @@ def run(
     if len(scaler_dict) > 0:
         scaler.load_state_dict(scaler_dict)
 
-    cache = []
+    cache = {}
     # collect the reference audio for tensorboard evaluation
     if os.path.isfile(
         os.path.join(get_logs_dir(), "reference", embedder_name, "feats.npy")
@@ -1025,19 +1066,37 @@ def train_and_evaluate(
         raw_d = net_d.module if hasattr(net_d, "module") else net_d
         num_base_disc = getattr(raw_d, "num_base_discriminators", 9)
         num_mrd_disc = getattr(raw_d, "num_mrd_discriminators", 3)
-        mrd_elapsed_epoch = max(1, epoch - mrd_start_epoch + 1)
+        steps_per_epoch = max(1, len(train_loader))
+        total_train_steps = max(1, custom_total_epoch * steps_per_epoch)
+        mrd_start_step = max(0, (mrd_start_epoch - 1) * steps_per_epoch)
+        mrd_elapsed_steps = max(0, global_step - mrd_start_step)
         if mrd_warmup_epochs <= 0:
+            eff_burnin_steps = 0
+            eff_ramp_steps = 0
             mrd_progress = 1.0
             mrd_phase = "active"
         else:
             burnin_epochs = mrd_warmup_epochs // 2 if mrd_warmup_epochs >= 2 else 0
             ramp_epochs = max(1, mrd_warmup_epochs - burnin_epochs)
-            if mrd_elapsed_epoch <= burnin_epochs:
+            max_warmup_steps = max(2, int(total_train_steps * 0.4))
+            eff_burnin_steps = (
+                min(max(150, burnin_epochs * steps_per_epoch), 600, max_warmup_steps // 2)
+                if burnin_epochs > 0
+                else 0
+            )
+            eff_ramp_steps = min(
+                max(150, ramp_epochs * steps_per_epoch),
+                600,
+                max(1, max_warmup_steps - eff_burnin_steps),
+            )
+            if eff_burnin_steps > 0 and mrd_elapsed_steps < eff_burnin_steps:
                 mrd_progress = 0.0
                 mrd_phase = "burn-in (D-only)"
             else:
                 mrd_progress = min(
-                    1.0, (mrd_elapsed_epoch - burnin_epochs) / float(ramp_epochs)
+                    1.0,
+                    (mrd_elapsed_steps - eff_burnin_steps + steps_per_epoch)
+                    / float(eff_ramp_steps),
                 )
                 mrd_phase = "ramp" if mrd_progress < 1.0 else "active"
         mrd_fm_w = mrd_weight * mrd_progress
@@ -1045,14 +1104,16 @@ def train_and_evaluate(
         g_fm_weights = [1.0] * num_base_disc + [mrd_fm_w] * num_mrd_disc
         g_adv_weights = [1.0] * num_base_disc + [mrd_adv_w] * num_mrd_disc
         skip_mrd_for_g = mrd_progress == 0.0
-        if rank == 0 and (mrd_progress < 1.0 or mrd_elapsed_epoch == mrd_warmup_epochs):
-            mrd_epoch_info = (
-                f", mrd_epoch={mrd_elapsed_epoch}/{mrd_warmup_epochs}"
-                if mrd_start_epoch > 1
-                else ""
+        total_mrd_warmup_steps = eff_burnin_steps + eff_ramp_steps
+        if rank == 0 and (
+            mrd_progress < 1.0
+            or (
+                total_mrd_warmup_steps > 0
+                and mrd_elapsed_steps < total_mrd_warmup_steps + steps_per_epoch
             )
+        ):
             print(
-                f"Hybrid MRD {mrd_phase}: epoch={epoch}/{mrd_warmup_epochs}{mrd_epoch_info}, "
+                f"Hybrid MRD {mrd_phase}: epoch={epoch}, mrd_step={mrd_elapsed_steps}/{total_mrd_warmup_steps}, "
                 f"mrd_fm_w={mrd_fm_w:.3f}, mrd_adv_w={mrd_adv_w:.3f}"
             )
     else:
@@ -1065,16 +1126,24 @@ def train_and_evaluate(
     )
     amp_device_type = "cuda" if device.type == "cuda" else "cpu"
 
-    # Data caching
+    # Data caching (per-sample on GPU so DistributedBucketSampler still re-shuffles batches every epoch)
     if device.type == "cuda" and cache_data_in_gpu:
-        data_iterator = cache
-        if cache == []:
-            for batch_idx, info in enumerate(train_loader):
-                # phone, phone_lengths, pitch, pitchf, spec, spec_lengths, wave, wave_lengths, sid
-                info = [tensor.cuda(device_id, non_blocking=True) for tensor in info]
-                cache.append((batch_idx, info))
-        else:
-            shuffle(cache)
+        if not cache:
+            unique_indices = sorted(
+                {idx for bucket in train_loader.batch_sampler.buckets for idx in bucket}
+            )
+            for idx in unique_indices:
+                sample = train_loader.dataset[idx]
+                cache[idx] = tuple(
+                    tensor.cuda(device_id, non_blocking=True) for tensor in sample
+                )
+        data_iterator = (
+            (
+                batch_idx,
+                train_loader.collate_fn([cache[idx] for idx in batch_indices]),
+            )
+            for batch_idx, batch_indices in enumerate(train_loader.batch_sampler)
+        )
     else:
         data_iterator = enumerate(train_loader)
 
@@ -1209,7 +1278,21 @@ def train_and_evaluate(
             optim_g.zero_grad(set_to_none=True)
             g_step_applied = True
             if train_dtype == torch.float16:
-                scale_before = scaler.get_scale()
+                def _get_optim_step(optim):
+                    for group in optim.param_groups:
+                        for p in group["params"]:
+                            if p.grad is not None:
+                                state = optim.state.get(p)
+                                if state and "step" in state:
+                                    step_val = state["step"]
+                                    return (
+                                        int(step_val.item())
+                                        if torch.is_tensor(step_val)
+                                        else int(step_val)
+                                    )
+                                return 0
+                    return 0
+
                 scaler.scale(loss_gen_all).backward()
                 scaler.unscale_(optim_g)
                 if grad_clip_g > 0:
@@ -1218,9 +1301,11 @@ def train_and_evaluate(
                     ).detach()
                 else:
                     grad_norm_g = commons.grad_norm_tensor(net_g.parameters())
+                g_step_before = _get_optim_step(optim_g)
                 scaler.step(optim_g)
+                g_step_after = _get_optim_step(optim_g)
                 scaler.update()
-                g_step_applied = scaler.get_scale() >= scale_before
+                g_step_applied = g_step_after > g_step_before
             else:
                 loss_gen_all.backward()
                 if grad_clip_g > 0:

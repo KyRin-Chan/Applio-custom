@@ -1,10 +1,19 @@
 import os
 import numpy as np
+import soundfile as sf
 import torch
 import torch.utils.data
 
 from rvc.train.mel_processing import spectrogram_torch
 from rvc.train.utils import load_filepaths_and_text, load_wav_to_torch
+
+
+def estimate_audio_frames(audiopath: str, hop_length: int) -> int:
+    """Return exact audio frame count via header metadata, with float32 WAV fallback."""
+    try:
+        return int(sf.info(audiopath).frames) // hop_length
+    except Exception:
+        return max(0, os.path.getsize(audiopath) - 44) // (4 * hop_length)
 
 
 class TextAudioLoaderMultiNSFsid(torch.utils.data.Dataset):
@@ -58,7 +67,7 @@ class TextAudioLoaderMultiNSFsid(torch.utils.data.Dataset):
                         )
                         continue
                 audiopaths_and_text_new.append([audiopath, text, pitch, pitchf, dv])
-                lengths.append(os.path.getsize(audiopath) // (3 * self.hop_length))
+                lengths.append(estimate_audio_frames(audiopath, self.hop_length))
         self.audiopaths_and_text = audiopaths_and_text_new
         self.lengths = lengths
 
@@ -95,8 +104,15 @@ class TextAudioLoaderMultiNSFsid(torch.utils.data.Dataset):
 
         len_phone = phone.size()[0]
         len_spec = spec.size()[-1]
-        if len_phone != len_spec:
-            len_min = min(len_phone, len_spec)
+        len_pitch = pitch.size(0)
+        len_pitchf = pitchf.size(0)
+        len_min = min(len_phone, len_spec, len_pitch, len_pitchf)
+        if (
+            len_phone != len_min
+            or len_spec != len_min
+            or len_pitch != len_min
+            or len_pitchf != len_min
+        ):
             len_wav = len_min * self.hop_length
 
             spec = spec[:, :len_min]
@@ -121,7 +137,7 @@ class TextAudioLoaderMultiNSFsid(torch.utils.data.Dataset):
         phone = np.repeat(phone, 2, axis=0)
         pitch = np.load(pitch)
         pitchf = np.load(pitchf)
-        n_num = min(phone.shape[0], 900)
+        n_num = min(phone.shape[0], pitch.shape[0], pitchf.shape[0], 900)
         phone = phone[:n_num, :]
         pitch = pitch[:n_num]
         pitchf = pitchf[:n_num]
@@ -188,33 +204,37 @@ class TextAudioCollateMultiNSFsid:
         Args:
             batch (list): List of data samples.
         """
+        device = batch[0][0].device
         _, ids_sorted_decreasing = torch.sort(
             torch.LongTensor([x[0].size(1) for x in batch]), dim=0, descending=True
         )
 
         max_spec_len = max([x[0].size(1) for x in batch])
         max_wave_len = max([x[1].size(1) for x in batch])
-        spec_lengths = torch.LongTensor(len(batch))
-        wave_lengths = torch.LongTensor(len(batch))
-        spec_padded = torch.FloatTensor(len(batch), batch[0][0].size(0), max_spec_len)
-        wave_padded = torch.FloatTensor(len(batch), 1, max_wave_len)
-        spec_padded.zero_()
-        wave_padded.zero_()
+        spec_lengths = torch.empty(len(batch), dtype=torch.long, device=device)
+        wave_lengths = torch.empty(len(batch), dtype=torch.long, device=device)
+        spec_padded = torch.zeros(
+            len(batch), batch[0][0].size(0), max_spec_len, dtype=torch.float32, device=device
+        )
+        wave_padded = torch.zeros(
+            len(batch), 1, max_wave_len, dtype=torch.float32, device=device
+        )
 
         max_phone_len = max([x[2].size(0) for x in batch])
-        phone_lengths = torch.LongTensor(len(batch))
-        phone_padded = torch.FloatTensor(
-            len(batch), max_phone_len, batch[0][2].shape[1]
+        phone_lengths = torch.empty(len(batch), dtype=torch.long, device=device)
+        phone_padded = torch.zeros(
+            len(batch), max_phone_len, batch[0][2].shape[1], dtype=torch.float32, device=device
         )
-        pitch_padded = torch.LongTensor(len(batch), max_phone_len)
-        pitchf_padded = torch.FloatTensor(len(batch), max_phone_len)
-        phone_padded.zero_()
-        pitch_padded.zero_()
-        pitchf_padded.zero_()
-        sid = torch.LongTensor(len(batch))
+        pitch_padded = torch.zeros(
+            len(batch), max_phone_len, dtype=torch.long, device=device
+        )
+        pitchf_padded = torch.zeros(
+            len(batch), max_phone_len, dtype=torch.float32, device=device
+        )
+        sid = torch.empty(len(batch), dtype=torch.long, device=device)
 
         for i in range(len(ids_sorted_decreasing)):
-            row = batch[ids_sorted_decreasing[i]]
+            row = batch[ids_sorted_decreasing[i].item()]
 
             spec = row[0]
             spec_padded[i, :, : spec.size(1)] = spec

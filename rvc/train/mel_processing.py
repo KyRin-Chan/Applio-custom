@@ -1,4 +1,8 @@
+import math
+from typing import Optional
 import torch
+import math
+from typing import Optional
 import torch.utils.data
 from librosa.filters import mel as librosa_mel_fn
 
@@ -121,17 +125,30 @@ class MultiScaleMelSpectrogramLoss(torch.nn.Module):
     def __init__(
         self,
         sample_rate: int = 24000,
-        n_mels: list[int] = [5, 10, 20, 40, 80, 160, 320],  # , 480],
-        window_lengths: list[int] = [32, 64, 128, 256, 512, 1024, 2048],  # , 4096],
+        n_mels: Optional[list[int]] = None,
+        window_lengths: Optional[list[int]] = None,
         loss_fn=torch.nn.L1Loss(),
     ):
         super().__init__()
         self.sample_rate = sample_rate
         self.loss_fn = loss_fn
-        self.log_base = torch.log(torch.tensor(10.0))
+        self.log_base = math.log(10.0)
         self.stft_params: list[tuple] = []
         self.hann_window: dict[int, torch.Tensor] = {}
         self.mel_banks: dict[int, torch.Tensor] = {}
+
+        if n_mels is None:
+            n_mels = (
+                [8, 20, 40, 80, 160, 320, 320]
+                if sample_rate >= 40000
+                else [5, 10, 20, 40, 80, 160, 320]
+            )
+        if window_lengths is None:
+            window_lengths = (
+                [64, 128, 256, 512, 1024, 2048, 4096]
+                if sample_rate >= 40000
+                else [32, 64, 128, 256, 512, 1024, 2048]
+            )
 
         self.stft_params = [(mel, win) for mel, win in zip(n_mels, window_lengths)]
 
@@ -147,7 +164,7 @@ class MultiScaleMelSpectrogramLoss(torch.nn.Module):
         # IDs for caching
         dtype_device = str(wav.dtype) + "_" + str(wav.device)
         win_dtype_device = str(window_length) + "_" + dtype_device
-        mel_dtype_device = str(n_mels) + "_" + dtype_device
+        mel_dtype_device = f"{n_mels}_{window_length}_{dtype_device}"
         # caching hann window
         if win_dtype_device not in self.hann_window:
             self.hann_window[win_dtype_device] = torch.hann_window(

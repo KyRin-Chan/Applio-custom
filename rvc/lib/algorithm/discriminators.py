@@ -1,3 +1,4 @@
+import math
 import torch
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
@@ -49,6 +50,7 @@ class MultiPeriodDiscriminator(torch.nn.Module):
             periods = [2, 3, 5, 7, 11, 17, 23, 37]
             resolutions = [[1024, 120, 600], [2048, 240, 1200], [512, 50, 240]]
 
+        is_v2_mrd = version == "v2_mrd"
         self.num_base_discriminators = 1 + len(periods)
         self.num_mrd_discriminators = len(resolutions)
         self.checkpointing = checkpointing
@@ -60,6 +62,8 @@ class MultiPeriodDiscriminator(torch.nn.Module):
                     r,
                     use_spectral_norm=use_spectral_norm,
                     fp32_precision_guard=fp32_precision_guard,
+                    use_hann_window=is_v2_mrd,
+                    normalize_stft=is_v2_mrd,
                 )
                 for r in resolutions
             ]
@@ -242,15 +246,24 @@ class DiscriminatorR(torch.nn.Module):
         resolution,
         use_spectral_norm=False,
         fp32_precision_guard: bool = False,
+        use_hann_window: bool = False,
+        normalize_stft: bool = False,
     ):
         super().__init__()
 
         self.resolution = resolution
         self.lrelu_slope = 0.1
         self.fp32_precision_guard = fp32_precision_guard
+        self.use_hann_window = use_hann_window
+        self.normalize_stft = normalize_stft
+        window_tensor = (
+            torch.hann_window(resolution[2], dtype=torch.float32)
+            if use_hann_window
+            else torch.ones(resolution[2], dtype=torch.float32)
+        )
         self.register_buffer(
             "window",
-            torch.ones(resolution[2], dtype=torch.float32),
+            window_tensor,
             persistent=False,
         )
         norm_f = spectral_norm if use_spectral_norm else weight_norm
@@ -340,9 +353,12 @@ class DiscriminatorR(torch.nn.Module):
                 return_complex=True,
             )
             stft_real = torch.view_as_real(stft_out)
-            return torch.sqrt(
+            mag = torch.sqrt(
                 stft_real[..., 0].pow(2) + stft_real[..., 1].pow(2) + 1e-6
             )  # [B, F, TT]
+            if self.normalize_stft:
+                mag = mag / math.sqrt(n_fft)
+            return mag
 
         if self.fp32_precision_guard:
             with torch.amp.autocast(

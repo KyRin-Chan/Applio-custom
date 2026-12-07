@@ -678,6 +678,16 @@ def _read_hop_length(model_dir, sampling_rate):
     return _DEFAULT_HOP_LENGTHS.get(sr, 400)
 
 
+def _estimate_audio_frames(audio_path: str, hop_length: int) -> int:
+    """Return exact audio frame count via soundfile header, with float32 WAV fallback."""
+    try:
+        import soundfile as sf
+
+        return int(sf.info(audio_path).frames) // hop_length
+    except Exception:
+        return max(0, os.path.getsize(audio_path) - 44) // (4 * hop_length)
+
+
 def estimate_training_steps(model_name, batch_size, total_epoch, sampling_rate, gpu):
     """Estimate or compute exact total training steps and steps/epoch for the UI."""
     try:
@@ -702,7 +712,6 @@ def estimate_training_steps(model_name, batch_size, total_epoch, sampling_rate, 
         return i18n("Run Preprocess / Extract Features first to calculate total steps.")
 
     hop_length = _read_hop_length(model_dir, sampling_rate)
-    denom = 3 * hop_length
 
     lengths = []
     is_exact = False
@@ -719,7 +728,7 @@ def estimate_training_steps(model_name, batch_size, total_epoch, sampling_rate, 
                         continue
                     resolved = _resolve_audio_path(parts[0])
                     if resolved:
-                        lengths.append(os.path.getsize(resolved) // denom)
+                        lengths.append(_estimate_audio_frames(resolved, hop_length))
             is_exact = len(lengths) > 0
         except OSError:
             lengths = []
@@ -730,7 +739,7 @@ def estimate_training_steps(model_name, batch_size, total_epoch, sampling_rate, 
             try:
                 for entry in os.scandir(sliced_dir):
                     if entry.is_file() and entry.name.lower().endswith(".wav"):
-                        lengths.append(entry.stat().st_size // denom)
+                        lengths.append(_estimate_audio_frames(entry.path, hop_length))
             except OSError:
                 lengths = []
 

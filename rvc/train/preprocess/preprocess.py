@@ -54,8 +54,8 @@ class PreProcess:
             max_sil_kept=500,
         )
         self.sr = sr
-        self.b_high, self.a_high = signal.butter(
-            N=5, Wn=HIGH_PASS_CUTOFF, btype="high", fs=self.sr
+        self.sos_high = signal.butter(
+            N=5, Wn=HIGH_PASS_CUTOFF, btype="high", fs=self.sr, output="sos"
         )
         self.exp_dir = exp_dir
         self.device = "cpu"
@@ -63,10 +63,26 @@ class PreProcess:
         os.makedirs(self.gt_wavs_dir, exist_ok=True)
 
     def _normalize_audio(self, audio: np.ndarray):
-        tmp_max = np.abs(audio).max()
+        if audio is None or len(audio) == 0:
+            return None
+        tmp_max = float(np.abs(audio).max())
         if tmp_max > 2.5:
             return None
-        return (audio / tmp_max * (MAX_AMPLITUDE * ALPHA)) + (1 - ALPHA) * audio
+        if tmp_max < 1e-6:
+            return audio
+        normalized = (audio / tmp_max * (MAX_AMPLITUDE * ALPHA)) + (1 - ALPHA) * audio
+        peak = float(np.abs(normalized).max())
+        if peak > MAX_AMPLITUDE:
+            normalized = normalized * (MAX_AMPLITUDE / peak)
+        return normalized
+
+    def _guard_peak(self, audio: np.ndarray, max_peak: float = 0.99):
+        if audio is None or len(audio) == 0:
+            return audio
+        peak = float(np.abs(audio).max())
+        if peak > max_peak:
+            return audio * (max_peak / peak)
+        return audio
 
     def process_audio_segment(
         self,
@@ -81,6 +97,11 @@ class PreProcess:
             return
         if normalization_mode == "post":
             normalized_audio = self._normalize_audio(normalized_audio)
+            if normalized_audio is None:
+                print(f"{sid}-{idx0}-{idx1}-filtered")
+                return
+        elif normalization_mode == "none":
+            normalized_audio = self._guard_peak(normalized_audio)
         wavfile.write(
             os.path.join(self.gt_wavs_dir, f"{sid}_{idx0}_{idx1}.wav"),
             self.sr,
@@ -98,22 +119,43 @@ class PreProcess:
     ):
         chunk_length = int(self.sr * chunk_len)
         overlap_length = int(self.sr * overlap_len)
+        step = max(1, chunk_length - overlap_length)
+        min_tail_len = int(self.sr * 1.0)
+        min_first_len = int(self.sr * 0.6)
         i = 0
         while i < len(audio):
             chunk = audio[i : i + chunk_length]
+            raw_len = len(chunk)
+            if raw_len == 0:
+                break
             if normalization_mode == "post":
                 chunk = self._normalize_audio(chunk)
-            if len(chunk) == chunk_length:
+                if chunk is None:
+                    print(f"{sid}-{idx0}-filtered")
+                    if raw_len < chunk_length:
+                        break
+                    i += step
+                    continue
+            elif normalization_mode == "none":
+                chunk = self._guard_peak(chunk)
+            should_write = (
+                raw_len == chunk_length
+                or raw_len >= min_tail_len
+                or (i == 0 and raw_len >= min_first_len)
+            )
+            if should_write:
                 # full SR for training
                 wavfile.write(
                     os.path.join(
                         self.gt_wavs_dir,
-                        f"{sid}_{idx0}_{i // (chunk_length - overlap_length)}.wav",
+                        f"{sid}_{idx0}_{i // step}.wav",
                     ),
                     self.sr,
                     chunk.astype(np.float32),
                 )
-            i += chunk_length - overlap_length
+            if raw_len < chunk_length:
+                break
+            i += step
 
     def process_audio(
         self,
@@ -132,9 +174,15 @@ class PreProcess:
             audio_length = librosa.get_duration(y=audio, sr=self.sr)
 
             if process_effects:
-                audio = signal.lfilter(self.b_high, self.a_high, audio)
+                if len(audio) > 33:
+                    audio = signal.sosfiltfilt(self.sos_high, audio)
+                else:
+                    audio = signal.sosfilt(self.sos_high, audio)
             if normalization_mode == "pre":
                 audio = self._normalize_audio(audio)
+                if audio is None:
+                    print(f"{sid}-{idx0}-filtered")
+                    return audio_length
             if cut_preprocess == "Skip":
                 # no cutting
                 self.process_audio_segment(
@@ -271,7 +319,9 @@ def preprocess_training_set(
         try:
             sid = 0 if root == input_root else int(os.path.basename(root))
             for f in filenames:
-                if f.lower().endswith((".wav", ".mp3", ".flac", ".ogg")):
+                if f.lower().endswith(
+                    (".wav", ".mp3", ".flac", ".ogg", ".opus", ".aiff", ".aif")
+                ):
                     files.append((os.path.join(root, f), idx, sid))
                     idx += 1
         except ValueError:

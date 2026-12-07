@@ -45,13 +45,17 @@ def build_optimizers(
     """Build generator and discriminator optimizers with optional TTUR scaling."""
     name = (optimizer_name or "AdamW").strip()
     if name == "AnyPrecisionAdamW":
-        if train_dtype == torch.bfloat16:
+        first_param = next(net_g.parameters(), None)
+        param_dtype = first_param.dtype if first_param is not None else torch.float32
+        if train_dtype == torch.bfloat16 and param_dtype == torch.bfloat16:
             from rvc.train.anyprecision_optimizer import AnyPrecisionAdamW
 
             optim_cls = AnyPrecisionAdamW
         else:
             print(
-                f"Warning: AnyPrecisionAdamW requires bfloat16 (got {train_dtype}); falling back to AdamW."
+                f"Warning: AnyPrecisionAdamW is for pure bfloat16 model parameters "
+                f"(got train_dtype={train_dtype}, param_dtype={param_dtype}); "
+                "falling back to AdamW for FP32 AMP stability and speed."
             )
             optim_cls = torch.optim.AdamW
     elif name == "RAdam":
@@ -118,6 +122,16 @@ def _build_single_scheduler(
     optimizer_name="AdamW",
 ):
     if not use_cosine_lr:
+        is_seq_base_lr = isinstance(base_lr, (list, tuple))
+        for i, group in enumerate(optimizer.param_groups):
+            if "initial_lr" not in group:
+                if is_seq_base_lr and len(base_lr) == len(optimizer.param_groups):
+                    target_lr = float(base_lr[i])
+                elif base_lr is not None and not is_seq_base_lr:
+                    target_lr = float(base_lr)
+                else:
+                    target_lr = float(group["lr"])
+                group["initial_lr"] = target_lr
         return torch.optim.lr_scheduler.ExponentialLR(
             optimizer, gamma=lr_decay, last_epoch=epoch_str - 2
         )
@@ -319,7 +333,7 @@ class ModelEMA:
     def load_state_dict(self, state):
         if not state:
             return
-        self.decay = float(state.get("decay", self.decay))
+        # Preserve caller-configured self.decay so users can adjust EMA decay on resume.
         self.start_steps = max(0, int(state.get("start_steps", self.start_steps)))
         self.updates = int(state.get("updates", 0))
         loaded_shadow = state.get("shadow", {})

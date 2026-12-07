@@ -119,9 +119,10 @@ def generate_filelist(model_path: str, sample_rate: int, include_mutes: int = 2)
             data = json.load(f)
     else:
         data = {}
+    int_sids = [int(s) for s in sids if str(s).isdigit()]
     data.update(
         {
-            "speakers_id": len(sids),
+            "speakers_id": (max(int_sids) + 1) if int_sids else max(1, len(sids)),
         }
     )
     with open(file_path, "w") as f:
