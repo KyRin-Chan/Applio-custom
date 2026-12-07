@@ -581,6 +581,8 @@ def run(
                 print(f"Warning: Could not inspect G checkpoint for RefineGAN version: {e}")
 
     resume_d_path = latest_checkpoint_path(experiment_dir, "D_*.pth")
+    resume_d_detected_disc = None
+    saved_mrd_start_epoch = None
     inspect_d_path = (
         resume_d_path
         if resume_d_path
@@ -595,6 +597,10 @@ def run(
             ckpt = torch.load(inspect_d_path, map_location="cpu", weights_only=True)
             sd = ckpt.get("model", ckpt) if isinstance(ckpt, dict) else {}
             detected_disc = detect_disc_version(sd, effective_disc_version)
+            if resume_d_path:
+                resume_d_detected_disc = detected_disc
+                if isinstance(ckpt, dict) and ckpt.get("mrd_start_epoch") is not None:
+                    saved_mrd_start_epoch = int(ckpt["mrd_start_epoch"])
             if detected_disc != effective_disc_version:
                 if rank == 0:
                     print(
@@ -611,6 +617,11 @@ def run(
         if rank == 0:
             print(
                 f"Enabling Hybrid Discriminator (v2 MPD + 3 MRD heads, warmup={mrd_warmup_epochs} epochs)."
+            )
+    elif not use_mrd_hybrid and effective_disc_version == "v2_mrd":
+        if rank == 0:
+            print(
+                "Keeping Hybrid Discriminator ('v2_mrd') because the checkpoint already uses Hybrid MRD heads."
             )
 
     # Initialize models and optimizers
@@ -703,6 +714,7 @@ def run(
 
     # Load checkpoint if available
     scaler_dict = {}
+    resumed_from_ckpt = False
     try:
         print("Starting training...", flush=True)
         _, _, _, epoch_str, scaler_dict = load_checkpoint(
@@ -713,6 +725,7 @@ def run(
         )
         epoch_str += 1
         global_step = (epoch_str - 1) * len(train_loader)
+        resumed_from_ckpt = True
 
     except Exception as e:
         epoch_str = 1
@@ -784,6 +797,21 @@ def run(
 
         if ema_g is not None:
             ema_g = ModelEMA(net_g, decay=ema_decay, start_steps=200)
+
+    if effective_disc_version == "v2_mrd":
+        if resumed_from_ckpt and resume_d_detected_disc == "v2":
+            mrd_start_epoch = epoch_str
+            if rank == 0:
+                print(
+                    f"Upgraded resumed v2 checkpoint to Hybrid v2+MRD at epoch {epoch_str}; "
+                    f"starting MRD burn-in/warmup from epoch {mrd_start_epoch}."
+                )
+        elif saved_mrd_start_epoch is not None:
+            mrd_start_epoch = saved_mrd_start_epoch
+        else:
+            mrd_start_epoch = 1
+    else:
+        mrd_start_epoch = 1
 
     if use_torch_compile:
         if device.type == "cuda" and not is_amd and hasattr(net_d, "compile"):
@@ -929,6 +957,7 @@ def run(
                 async_io=async_io,
                 vocoder_name=effective_vocoder,
                 disc_version_name=effective_disc_version,
+                mrd_start_epoch=mrd_start_epoch,
             )
 
             scheduler_g.step()
@@ -960,6 +989,7 @@ def train_and_evaluate(
     async_io=None,
     vocoder_name=vocoder,
     disc_version_name=disc_version,
+    mrd_start_epoch=1,
 ):
     """
     Trains and evaluates the model for one epoch.
@@ -992,32 +1022,43 @@ def train_and_evaluate(
     net_d.train()
 
     if disc_version_name == "v2_mrd":
+        raw_d = net_d.module if hasattr(net_d, "module") else net_d
+        num_base_disc = getattr(raw_d, "num_base_discriminators", 9)
+        num_mrd_disc = getattr(raw_d, "num_mrd_discriminators", 3)
+        mrd_elapsed_epoch = max(1, epoch - mrd_start_epoch + 1)
         if mrd_warmup_epochs <= 0:
             mrd_progress = 1.0
             mrd_phase = "active"
         else:
             burnin_epochs = mrd_warmup_epochs // 2 if mrd_warmup_epochs >= 2 else 0
             ramp_epochs = max(1, mrd_warmup_epochs - burnin_epochs)
-            if epoch <= burnin_epochs:
+            if mrd_elapsed_epoch <= burnin_epochs:
                 mrd_progress = 0.0
                 mrd_phase = "burn-in (D-only)"
             else:
                 mrd_progress = min(
-                    1.0, (epoch - burnin_epochs) / float(ramp_epochs)
+                    1.0, (mrd_elapsed_epoch - burnin_epochs) / float(ramp_epochs)
                 )
                 mrd_phase = "ramp" if mrd_progress < 1.0 else "active"
         mrd_fm_w = mrd_weight * mrd_progress
         mrd_adv_w = min(1.0, mrd_weight * 1.5) * mrd_progress
-        g_fm_weights = [1.0] * 9 + [mrd_fm_w] * 3
-        g_adv_weights = [1.0] * 9 + [mrd_adv_w] * 3
-        if rank == 0 and (mrd_progress < 1.0 or epoch == mrd_warmup_epochs):
+        g_fm_weights = [1.0] * num_base_disc + [mrd_fm_w] * num_mrd_disc
+        g_adv_weights = [1.0] * num_base_disc + [mrd_adv_w] * num_mrd_disc
+        skip_mrd_for_g = mrd_progress == 0.0
+        if rank == 0 and (mrd_progress < 1.0 or mrd_elapsed_epoch == mrd_warmup_epochs):
+            mrd_epoch_info = (
+                f", mrd_epoch={mrd_elapsed_epoch}/{mrd_warmup_epochs}"
+                if mrd_start_epoch > 1
+                else ""
+            )
             print(
-                f"Hybrid MRD {mrd_phase}: epoch={epoch}/{mrd_warmup_epochs}, "
+                f"Hybrid MRD {mrd_phase}: epoch={epoch}/{mrd_warmup_epochs}{mrd_epoch_info}, "
                 f"mrd_fm_w={mrd_fm_w:.3f}, mrd_adv_w={mrd_adv_w:.3f}"
             )
     else:
         g_fm_weights = None
         g_adv_weights = None
+        skip_mrd_for_g = False
 
     use_amp = device.type == "cuda" and (
         train_dtype == torch.bfloat16 or train_dtype == torch.float16
@@ -1127,7 +1168,9 @@ def train_and_evaluate(
                 device_type="cuda", enabled=use_amp, dtype=train_dtype
             ):
                 # Generator backward and update
-                _, y_d_hat_g, fmap_r, fmap_g = net_d(wave, y_hat, detach_real=True)
+                _, y_d_hat_g, fmap_r, fmap_g = net_d(
+                    wave, y_hat, detach_real=True, skip_mrd=skip_mrd_for_g
+                )
 
             with torch.amp.autocast(device_type=amp_device_type, enabled=False):
                 if multiscale_mel_loss:
@@ -1474,6 +1517,9 @@ def train_and_evaluate(
                             config.train.learning_rate,
                             epoch,
                             scaler,
+                            mrd_start_epoch=(
+                                mrd_start_epoch if disc_version_name == "v2_mrd" else None
+                            ),
                         ),
                         os.path.join(experiment_dir, "D_" + checkpoint_suffix),
                     )

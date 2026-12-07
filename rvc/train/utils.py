@@ -115,7 +115,7 @@ def snapshot_to_cpu(obj):
 
 
 def build_checkpoint_snapshot(
-    model, optimizer, learning_rate, iteration, scaler, ema=None
+    model, optimizer, learning_rate, iteration, scaler, ema=None, mrd_start_epoch=None
 ):
     """Build an isolated CPU-resident checkpoint payload for async or sync saving."""
     state_dict = (
@@ -130,6 +130,8 @@ def build_checkpoint_snapshot(
     }
     if ema is not None:
         checkpoint_data["ema"] = ema.state_dict()
+    if mrd_start_epoch is not None:
+        checkpoint_data["mrd_start_epoch"] = int(mrd_start_epoch)
     return checkpoint_data
 
 

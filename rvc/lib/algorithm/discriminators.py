@@ -71,7 +71,13 @@ class MultiPeriodDiscriminator(torch.nn.Module):
         y_hat,
         return_fmap: bool = True,
         detach_real: bool = False,
+        skip_mrd: bool = False,
     ):
+        active_discriminators = (
+            self.discriminators[: self.num_base_discriminators]
+            if (skip_mrd and self.num_mrd_discriminators > 0)
+            else self.discriminators
+        )
         y_d_rs, y_d_gs, fmap_rs, fmap_gs = [], [], [], []
         if (
             self.training
@@ -82,7 +88,7 @@ class MultiPeriodDiscriminator(torch.nn.Module):
             and y.shape == y_hat.shape
         ):
             y_both = torch.cat([y, y_hat], dim=0)
-            for d in self.discriminators:
+            for d in active_discriminators:
                 y_d_both, fmap_both = d(y_both)
                 y_d_r, y_d_g = y_d_both.chunk(2, dim=0)
                 y_d_rs.append(y_d_r)
@@ -100,7 +106,7 @@ class MultiPeriodDiscriminator(torch.nn.Module):
                     fmap_gs.append([])
             return y_d_rs, y_d_gs, fmap_rs, fmap_gs
 
-        for d in self.discriminators:
+        for d in active_discriminators:
             if self.training and self.checkpointing:
                 if detach_real:
                     with torch.no_grad():
@@ -333,7 +339,10 @@ class DiscriminatorR(torch.nn.Module):
                 center=False,
                 return_complex=True,
             )
-            return torch.norm(torch.view_as_real(stft_out), p=2, dim=-1)  # [B, F, TT]
+            stft_real = torch.view_as_real(stft_out)
+            return torch.sqrt(
+                stft_real[..., 0].pow(2) + stft_real[..., 1].pow(2) + 1e-6
+            )  # [B, F, TT]
 
         if self.fp32_precision_guard:
             with torch.amp.autocast(
