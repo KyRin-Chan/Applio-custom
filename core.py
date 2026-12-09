@@ -514,20 +514,20 @@ def run_train_script(
     checkpointing: bool = False,
     shutdown_check: bool = False,
     multiscale_mel_loss: bool = False,
-    use_cosine_lr: bool = True,
+    use_cosine_lr: bool = False,
     warmup_epochs: int = 2,
     cosine_eta_min: float = 1e-5,
-    use_ema: bool = True,
+    use_ema: bool = False,
     ema_decay: float = 0.99,
-    d_lr_coeff: float = 0.8,
+    d_lr_coeff: float = 1.0,
     g_lr_coeff: float = 1.0,
     optimizer: str = "AdamW",
     grad_clip_g: float = 0.0,
     grad_clip_d: float = 0.0,
-    use_mrd_hybrid: bool = True,
+    use_mrd_hybrid: bool = False,
     mrd_warmup_epochs: int = 16,
     torch_compile: bool = False,
-    auto_scale_lr: bool = True,
+    auto_scale_lr: bool = False,
     mrd_weight: float = 0.25,
 ):
     if pretrained:
@@ -1176,7 +1176,7 @@ def extract(**kwargs):
 @click.option(
     "--total-epoch",
     type=click.IntRange(1, 10000),
-    default=160,
+    default=200,
     help="Total number of training epochs.",
 )
 @click.option(
@@ -1186,7 +1186,7 @@ def extract(**kwargs):
     help="Training sampling rate.",
 )
 @click.option(
-    "--batch-size", type=click.IntRange(1, 64), default=12, help="Training batch size."
+    "--batch-size", type=click.IntRange(1, 64), default=8, help="Training batch size."
 )
 @click.option("--gpu", type=str, default="0", help="GPU device to use.")
 @click.option(
@@ -1230,7 +1230,7 @@ def extract(**kwargs):
 )
 @click.option(
     "--use-cosine-lr/--no-cosine-lr",
-    default=True,
+    default=False,
     help="Use Cosine Annealing LR scheduler instead of ExponentialLR.",
 )
 @click.option(
@@ -1247,7 +1247,7 @@ def extract(**kwargs):
 )
 @click.option(
     "--use-ema/--no-ema",
-    default=True,
+    default=False,
     help="Maintain Exponential Moving Average (EMA) weights for Generator.",
 )
 @click.option(
@@ -1259,7 +1259,7 @@ def extract(**kwargs):
 @click.option(
     "--d-lr-coeff",
     type=float,
-    default=0.8,
+    default=1.0,
     help="Discriminator learning rate multiplier (TTUR).",
 )
 @click.option(
@@ -1288,7 +1288,7 @@ def extract(**kwargs):
 )
 @click.option(
     "--use-mrd-hybrid/--no-mrd-hybrid",
-    default=True,
+    default=False,
     help="Attach 3 MRD spectral heads onto v2 MPD during training (keeps legacy RefineGAN inference compatibility).",
 )
 @click.option(
@@ -1310,7 +1310,7 @@ def extract(**kwargs):
 )
 @click.option(
     "--auto-scale-lr/--no-auto-scale-lr",
-    default=True,
+    default=False,
     help="Auto-scale learning rate by sqrt(effective_batch_size / 8), clamped to 0.5x-1.5x.",
 )
 def train(**kwargs):

@@ -985,7 +985,7 @@ def train_tab():
                         "Audio normalization: Select 'none' if the files are already normalized, 'pre' to normalize the entire input file at once, or 'post' to normalize each slice individually."
                     ),
                     choices=["none", "pre", "post"],
-                    value="post",
+                    value="none",
                     interactive=True,
                     visible=True,
                 )
@@ -1130,7 +1130,7 @@ def train_tab():
             batch_size = gr.Slider(
                 1,
                 64,
-                12,
+                8,
                 step=1,
                 label=i18n("Batch Size"),
                 info=i18n(
@@ -1150,7 +1150,7 @@ def train_tab():
             total_epoch = gr.Slider(
                 1,
                 10000,
-                160,
+                200,
                 step=1,
                 label=i18n("Total Epoch"),
                 info=i18n(
@@ -1164,7 +1164,7 @@ def train_tab():
                 "Pre-calculated using the exact bucket sampler from filelist.txt (or sliced_audios before feature extraction)."
             ),
             value=estimate_training_steps(
-                "my-project", 12, 160, "40000", str(get_number_of_gpus())
+                "my-project", 8, 200, "40000", str(get_number_of_gpus())
             ),
             interactive=False,
         )
@@ -1294,7 +1294,7 @@ def train_tab():
                             info=i18n(
                                 "Use Cosine Annealing LR instead of ExponentialLR."
                             ),
-                            value=True,
+                            value=False,
                             interactive=True,
                         )
                         auto_scale_lr = gr.Checkbox(
@@ -1302,7 +1302,7 @@ def train_tab():
                             info=i18n(
                                 "Scale learning rate by sqrt(effective_batch_size / 8), clamped to 0.5x-1.5x for AdamW GAN stability."
                             ),
-                            value=True,
+                            value=False,
                             interactive=True,
                         )
                         warmup_epochs = gr.Number(
@@ -1337,7 +1337,7 @@ def train_tab():
                             info=i18n(
                                 "Maintain FP32 Exponential Moving Average weights for Generator and export EMA weights."
                             ),
-                            value=True,
+                            value=False,
                             interactive=True,
                         )
                         ema_decay = gr.Slider(
@@ -1351,7 +1351,7 @@ def train_tab():
                         d_lr_coeff = gr.Slider(
                             0.1,
                             2.0,
-                            value=0.8,
+                            value=1.0,
                             step=0.05,
                             label=i18n("Discriminator LR Coeff (TTUR)"),
                             info=i18n(
@@ -1390,7 +1390,7 @@ def train_tab():
                             info=i18n(
                                 "Add MRD spectral heads to v2 discriminator during training (keeps G compatible)."
                             ),
-                            value=True,
+                            value=False,
                             interactive=True,
                         )
                         mrd_warmup_epochs = gr.Number(

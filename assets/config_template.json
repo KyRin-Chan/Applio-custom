@@ -11,7 +11,7 @@
   },
   "version": "3.7.2",
   "model_author": "None",
-  "precision": "fp16",
+  "precision": "fp32+bf16",
   "rmvpe_high_register": {
     "enabled": false,
     "mode": "true_pitch",

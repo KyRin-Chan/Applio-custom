@@ -94,14 +94,14 @@ checkpointing = _strtobool(sys.argv[14])
 def _parse_extra_train_args(argv):
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--multiscale-mel-loss", type=_strtobool, default=False)
-    parser.add_argument("--use-cosine-lr", type=_strtobool, default=True)
+    parser.add_argument("--use-cosine-lr", type=_strtobool, default=False)
     parser.add_argument("--warmup-epochs", type=int, default=2)
     parser.add_argument("--cosine-eta-min", type=float, default=1e-5)
-    parser.add_argument("--use-ema", type=_strtobool, default=True)
+    parser.add_argument("--use-ema", type=_strtobool, default=False)
     parser.add_argument("--ema-decay", type=float, default=0.99)
-    parser.add_argument("--d-lr-coeff", type=float, default=0.8)
+    parser.add_argument("--d-lr-coeff", type=float, default=1.0)
     parser.add_argument("--g-lr-coeff", type=float, default=1.0)
-    parser.add_argument("--auto-scale-lr", type=_strtobool, default=True)
+    parser.add_argument("--auto-scale-lr", type=_strtobool, default=False)
     parser.add_argument(
         "--optimizer",
         type=str,
@@ -111,7 +111,7 @@ def _parse_extra_train_args(argv):
     parser.add_argument("--grad-clip", type=float, default=0.0)
     parser.add_argument("--grad-clip-g", type=float, default=0.0)
     parser.add_argument("--grad-clip-d", type=float, default=0.0)
-    parser.add_argument("--use-mrd-hybrid", type=_strtobool, default=True)
+    parser.add_argument("--use-mrd-hybrid", type=_strtobool, default=False)
     parser.add_argument("--mrd-warmup-epochs", type=int, default=16)
     parser.add_argument("--mrd-weight", type=float, default=0.25)
     parser.add_argument("--torch-compile", type=_strtobool, default=False)
