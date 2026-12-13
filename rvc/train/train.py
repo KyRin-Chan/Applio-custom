@@ -117,6 +117,12 @@ def _parse_extra_train_args(argv):
     parser.add_argument("--mrd-warmup-epochs", type=int, default=16)
     parser.add_argument("--mrd-weight", type=float, default=0.25)
     parser.add_argument("--torch-compile", type=_strtobool, default=False)
+    parser.add_argument(
+        "--torch-compile-mode",
+        type=str,
+        default="reduce-overhead",
+        choices=["reduce-overhead", "default", "max-autotune-no-cudagraphs"],
+    )
     args, unknown = parser.parse_known_args(argv)
     if unknown:
         print(f"Warning: Ignoring unrecognized training args: {unknown}")
@@ -149,6 +155,7 @@ use_mrd_hybrid = extra_args.use_mrd_hybrid
 mrd_warmup_epochs = max(0, extra_args.mrd_warmup_epochs)
 mrd_weight = max(0.0, float(extra_args.mrd_weight))
 use_torch_compile = extra_args.torch_compile
+torch_compile_mode = extra_args.torch_compile_mode
 disc_version = "v2"
 
 if vocoder == "RefineGAN":
@@ -686,8 +693,11 @@ def run(
         mrd_lr_str = (
             f", lr_d_mrd={base_lrs_d[1]:.2e}" if len(base_lrs_d) > 1 else ""
         )
+        optim_g_fused = bool(optim_g.defaults.get("fused", False))
+        optim_d_fused = bool(optim_d.defaults.get("fused", False))
         print(
             f"Optimizer: {optimizer_name} (base_lr={config.train.learning_rate:.2e}, g_lr_coeff={g_lr_coeff}, d_lr_coeff={d_lr_coeff}) | "
+            f"fused=(G:{optim_g_fused}, D:{optim_d_fused}) | "
             f"auto_scale_lr={auto_scale_lr} (scale={lr_scale:.3f}, lr_g={effective_lr_g:.2e}, lr_d={effective_lr_d:.2e}{mrd_lr_str}) | "
             f"Scheduler: {'CosineAnnealingLR' if use_cosine_lr else 'ExponentialLR'} "
             f"(warmup_epochs={warmup_epochs}, eta_min={cosine_eta_min}) | "
@@ -863,6 +873,22 @@ def run(
 
     if use_torch_compile:
         if device.type == "cuda" and not is_amd and hasattr(net_d, "compile"):
+            effective_compile_mode = torch_compile_mode
+            if effective_compile_mode == "reduce-overhead" and (
+                sys.platform == "win32" or checkpointing
+            ):
+                effective_compile_mode = "default"
+                if rank == 0:
+                    reason = "Windows" if sys.platform == "win32" else "gradient checkpointing"
+                    print(
+                        f"Warning: torch.compile mode='reduce-overhead' is not used with {reason}; "
+                        "falling back to mode='default'."
+                    )
+            if effective_compile_mode == "reduce-overhead" and use_mrd_hybrid and rank == 0:
+                print(
+                    "torch.compile mode='reduce-overhead': Hybrid MRD spectrogram processing remains eager; "
+                    "the rest of the compiled models use CUDA Graphs."
+                )
             has_cxx = True
             if sys.platform != "win32":
                 cxx_candidates = [
@@ -884,11 +910,11 @@ def run(
                 try:
                     if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "config"):
                         torch._dynamo.config.suppress_errors = True
-                    raw_g.dec.compile(mode="default")
-                    raw_d.compile(mode="default")
+                    raw_g.dec.compile(mode=effective_compile_mode)
+                    raw_d.compile(mode=effective_compile_mode)
                     if rank == 0:
                         print(
-                            "Enabled targeted torch.compile (mode='default') for net_g.dec and net_d."
+                            f"Enabled targeted torch.compile (mode='{effective_compile_mode}') for net_g.dec and net_d."
                         )
                 except Exception as e:
                     if rank == 0:
@@ -1165,6 +1191,16 @@ def train_and_evaluate(
 
     epoch_recorder = EpochRecorder()
     num_batches = max(1, len(train_loader))
+    mark_cudagraph_step_begin = (
+        torch.compiler.cudagraph_mark_step_begin
+        if (
+            use_torch_compile
+            and device.type == "cuda"
+            and hasattr(torch, "compiler")
+            and hasattr(torch.compiler, "cudagraph_mark_step_begin")
+        )
+        else None
+    )
     # Keep machine-readable counters in the live bar so both terminal capture
     # and the desktop job stream can track batches without separate log rows.
     with tqdm(
@@ -1195,6 +1231,9 @@ def train_and_evaluate(
                 wave_lengths,
                 sid,
             ) = info
+
+            if mark_cudagraph_step_begin is not None:
+                mark_cudagraph_step_begin()
 
             with torch.amp.autocast(
                 device_type="cuda", enabled=use_amp, dtype=train_dtype

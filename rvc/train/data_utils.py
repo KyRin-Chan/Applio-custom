@@ -205,55 +205,53 @@ class TextAudioCollateMultiNSFsid:
             batch (list): List of data samples.
         """
         device = batch[0][0].device
-        _, ids_sorted_decreasing = torch.sort(
-            torch.LongTensor([x[0].size(1) for x in batch]), dim=0, descending=True
+        sorted_batch = sorted(batch, key=lambda x: x[0].size(1), reverse=True)
+        spec_lens = [x[0].size(1) for x in sorted_batch]
+        wave_lens = [x[1].size(1) for x in sorted_batch]
+        phone_lens = [x[2].size(0) for x in sorted_batch]
+        spec_lengths = torch.tensor(spec_lens, dtype=torch.long, device=device)
+        wave_lengths = torch.tensor(wave_lens, dtype=torch.long, device=device)
+        phone_lengths = torch.tensor(phone_lens, dtype=torch.long, device=device)
+        sid = torch.stack([x[5].reshape(()) for x in sorted_batch], dim=0).to(
+            dtype=torch.long, device=device
         )
 
-        max_spec_len = max([x[0].size(1) for x in batch])
-        max_wave_len = max([x[1].size(1) for x in batch])
-        spec_lengths = torch.empty(len(batch), dtype=torch.long, device=device)
-        wave_lengths = torch.empty(len(batch), dtype=torch.long, device=device)
-        spec_padded = torch.zeros(
-            len(batch), batch[0][0].size(0), max_spec_len, dtype=torch.float32, device=device
-        )
-        wave_padded = torch.zeros(
-            len(batch), 1, max_wave_len, dtype=torch.float32, device=device
-        )
+        if min(spec_lens) == max(spec_lens):
+            spec_padded = torch.stack([x[0] for x in sorted_batch], dim=0).to(
+                dtype=torch.float32
+            )
+        else:
+            spec_padded = (
+                torch.nn.utils.rnn.pad_sequence(
+                    [x[0].transpose(0, 1) for x in sorted_batch], batch_first=True
+                )
+                .transpose(1, 2)
+                .contiguous()
+                .to(dtype=torch.float32)
+            )
 
-        max_phone_len = max([x[2].size(0) for x in batch])
-        phone_lengths = torch.empty(len(batch), dtype=torch.long, device=device)
-        phone_padded = torch.zeros(
-            len(batch), max_phone_len, batch[0][2].shape[1], dtype=torch.float32, device=device
-        )
-        pitch_padded = torch.zeros(
-            len(batch), max_phone_len, dtype=torch.long, device=device
-        )
-        pitchf_padded = torch.zeros(
-            len(batch), max_phone_len, dtype=torch.float32, device=device
-        )
-        sid = torch.empty(len(batch), dtype=torch.long, device=device)
+        if min(wave_lens) == max(wave_lens):
+            wave_padded = torch.stack([x[1] for x in sorted_batch], dim=0).to(
+                dtype=torch.float32
+            )
+        else:
+            wave_padded = (
+                torch.nn.utils.rnn.pad_sequence(
+                    [x[1].squeeze(0) for x in sorted_batch], batch_first=True
+                )
+                .unsqueeze(1)
+                .to(dtype=torch.float32)
+            )
 
-        for i in range(len(ids_sorted_decreasing)):
-            row = batch[ids_sorted_decreasing[i].item()]
-
-            spec = row[0]
-            spec_padded[i, :, : spec.size(1)] = spec
-            spec_lengths[i] = spec.size(1)
-
-            wave = row[1]
-            wave_padded[i, :, : wave.size(1)] = wave
-            wave_lengths[i] = wave.size(1)
-
-            phone = row[2]
-            phone_padded[i, : phone.size(0), :] = phone
-            phone_lengths[i] = phone.size(0)
-
-            pitch = row[3]
-            pitch_padded[i, : pitch.size(0)] = pitch
-            pitchf = row[4]
-            pitchf_padded[i, : pitchf.size(0)] = pitchf
-
-            sid[i] = row[5]
+        phone_padded = torch.nn.utils.rnn.pad_sequence(
+            [x[2] for x in sorted_batch], batch_first=True
+        ).to(dtype=torch.float32)
+        pitch_padded = torch.nn.utils.rnn.pad_sequence(
+            [x[3] for x in sorted_batch], batch_first=True
+        ).to(dtype=torch.long)
+        pitchf_padded = torch.nn.utils.rnn.pad_sequence(
+            [x[4] for x in sorted_batch], batch_first=True
+        ).to(dtype=torch.float32)
 
         return (
             phone_padded,

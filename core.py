@@ -531,6 +531,7 @@ def run_train_script(
     learning_rate: float = 0.0,
     freeze_g_epochs: int = 0,
     mrd_weight: float = 0.25,
+    torch_compile_mode: str = "reduce-overhead",
 ):
     if pretrained:
         if not custom_pretrained:
@@ -604,6 +605,8 @@ def run_train_script(
                 mrd_weight,
                 "--torch-compile",
                 torch_compile,
+                "--torch-compile-mode",
+                torch_compile_mode,
                 "--auto-scale-lr",
                 auto_scale_lr,
                 "--learning-rate",
@@ -1315,6 +1318,12 @@ def extract(**kwargs):
     help="Compile fixed-shape generator decoder and discriminator with torch.compile (Linux/CUDA recommended).",
 )
 @click.option(
+    "--torch-compile-mode",
+    type=click.Choice(["reduce-overhead", "default", "max-autotune-no-cudagraphs"]),
+    default="reduce-overhead",
+    help="torch.compile mode for net_g.dec and net_d ('reduce-overhead' enables CUDA Graph Trees on Linux/CUDA).",
+)
+@click.option(
     "--auto-scale-lr/--no-auto-scale-lr",
     default=False,
     help="Auto-scale learning rate by sqrt(effective_batch_size / 8), clamped to 0.5x-1.5x.",
@@ -1369,6 +1378,7 @@ def train(**kwargs):
         learning_rate=kwargs["learning_rate"],
         freeze_g_epochs=kwargs["freeze_g_epochs"],
         mrd_weight=kwargs["mrd_weight"],
+        torch_compile_mode=kwargs["torch_compile_mode"],
     )
     click.echo(result)
 

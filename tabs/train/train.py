@@ -1434,7 +1434,7 @@ def train_tab():
                         torch_compile = gr.Checkbox(
                             label=i18n("Torch Compile (Decoder & Discriminator)"),
                             info=i18n(
-                                "Compile fixed-shape net_g.dec and net_d with torch.compile to reduce CPU kernel launch overhead on Linux/CUDA (~30-60s warmup on epoch 1)."
+                                "Compile fixed-shape net_g.dec and net_d with torch.compile to reduce CPU kernel launch overhead. Uses reduce-overhead (CUDA Graph Trees) on Linux/CUDA; automatically falls back to default on Windows or when gradient checkpointing is enabled (~30-60s warmup on epoch 1)."
                             ),
                             value=False,
                             interactive=True,
