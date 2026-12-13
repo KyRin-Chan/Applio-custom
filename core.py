@@ -528,6 +528,7 @@ def run_train_script(
     mrd_warmup_epochs: int = 16,
     torch_compile: bool = False,
     auto_scale_lr: bool = False,
+    learning_rate: float = 0.0,
     mrd_weight: float = 0.25,
 ):
     if pretrained:
@@ -604,6 +605,8 @@ def run_train_script(
                 torch_compile,
                 "--auto-scale-lr",
                 auto_scale_lr,
+                "--learning-rate",
+                float(learning_rate),
             ],
         ),
     ]
@@ -1313,6 +1316,12 @@ def extract(**kwargs):
     default=False,
     help="Auto-scale learning rate by sqrt(effective_batch_size / 8), clamped to 0.5x-1.5x.",
 )
+@click.option(
+    "--learning-rate",
+    type=float,
+    default=0.0,
+    help="Base learning rate override (0 uses config default 1e-4).",
+)
 def train(**kwargs):
     """Train an RVC model."""
     result = run_train_script(
@@ -1348,6 +1357,7 @@ def train(**kwargs):
         mrd_warmup_epochs=kwargs["mrd_warmup_epochs"],
         torch_compile=kwargs["torch_compile"],
         auto_scale_lr=kwargs["auto_scale_lr"],
+        learning_rate=kwargs["learning_rate"],
         mrd_weight=kwargs["mrd_weight"],
     )
     click.echo(result)

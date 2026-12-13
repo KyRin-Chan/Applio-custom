@@ -102,6 +102,7 @@ def _parse_extra_train_args(argv):
     parser.add_argument("--d-lr-coeff", type=float, default=1.0)
     parser.add_argument("--g-lr-coeff", type=float, default=1.0)
     parser.add_argument("--auto-scale-lr", type=_strtobool, default=False)
+    parser.add_argument("--learning-rate", type=float, default=0.0)
     parser.add_argument(
         "--optimizer",
         type=str,
@@ -127,6 +128,7 @@ randomized = True
 d_lr_coeff = extra_args.d_lr_coeff
 g_lr_coeff = extra_args.g_lr_coeff
 auto_scale_lr = extra_args.auto_scale_lr
+custom_learning_rate = float(extra_args.learning_rate)
 d_step_per_g_step = 1
 multiscale_mel_loss = extra_args.multiscale_mel_loss
 use_cosine_lr = extra_args.use_cosine_lr
@@ -654,6 +656,9 @@ def run(
         net_g = net_g.to(device)
         net_d = net_d.to(device)
 
+    if custom_learning_rate > 0:
+        config.train.learning_rate = custom_learning_rate
+
     lr_scale = (
         compute_batch_lr_scale(batch_size, n_gpus) if auto_scale_lr else 1.0
     )
@@ -680,7 +685,7 @@ def run(
             f", lr_d_mrd={base_lrs_d[1]:.2e}" if len(base_lrs_d) > 1 else ""
         )
         print(
-            f"Optimizer: {optimizer_name} (g_lr_coeff={g_lr_coeff}, d_lr_coeff={d_lr_coeff}) | "
+            f"Optimizer: {optimizer_name} (base_lr={config.train.learning_rate:.2e}, g_lr_coeff={g_lr_coeff}, d_lr_coeff={d_lr_coeff}) | "
             f"auto_scale_lr={auto_scale_lr} (scale={lr_scale:.3f}, lr_g={effective_lr_g:.2e}, lr_d={effective_lr_d:.2e}{mrd_lr_str}) | "
             f"Scheduler: {'CosineAnnealingLR' if use_cosine_lr else 'ExponentialLR'} "
             f"(warmup_epochs={warmup_epochs}, eta_min={cosine_eta_min}) | "

@@ -1280,7 +1280,25 @@ def train_tab():
 
             with gr.Accordion(i18n("Optimization Extensions"), open=False):
                 with gr.Row():
+                    apply_merged_pretrain_preset_btn = gr.Button(
+                        i18n("Apply Merged-Pretrain Preset"), variant="secondary"
+                    )
+                    reset_opt_defaults_btn = gr.Button(
+                        i18n("Reset Optimization Defaults"), variant="secondary"
+                    )
+                with gr.Row():
                     with gr.Column():
+                        learning_rate = gr.Number(
+                            label=i18n("Base Learning Rate"),
+                            info=i18n(
+                                "Base learning rate before G/D LR coeffs and batch auto-scaling (default: 1e-4; 5e-5 recommended for merged pretrains)."
+                            ),
+                            value=1e-4,
+                            minimum=1e-7,
+                            maximum=1e-2,
+                            step=1e-5,
+                            interactive=True,
+                        )
                         multiscale_mel_loss = gr.Checkbox(
                             label=i18n("Multi-Scale Mel Loss"),
                             info=i18n(
@@ -1411,6 +1429,68 @@ def train_tab():
                             value=False,
                             interactive=True,
                         )
+
+            def apply_merged_pretrain_preset():
+                gr.Info(i18n("Merged-pretrain fine-tuning preset applied."))
+                return (
+                    5e-5,
+                    True,
+                    False,
+                    5,
+                    5e-6,
+                    "AdamW",
+                    True,
+                    0.995,
+                    1.0,
+                    0.8,
+                    500.0,
+                    50.0,
+                    False,
+                )
+
+            def reset_optimization_defaults():
+                gr.Info(i18n("Optimization defaults restored."))
+                return (
+                    1e-4,
+                    False,
+                    False,
+                    2,
+                    1e-5,
+                    "AdamW",
+                    False,
+                    0.99,
+                    1.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    False,
+                )
+
+            optimization_preset_outputs = [
+                learning_rate,
+                use_cosine_lr,
+                auto_scale_lr,
+                warmup_epochs,
+                cosine_eta_min,
+                optimizer,
+                use_ema,
+                ema_decay,
+                d_lr_coeff,
+                g_lr_coeff,
+                grad_clip_g,
+                grad_clip_d,
+                use_mrd_hybrid,
+            ]
+            apply_merged_pretrain_preset_btn.click(
+                fn=apply_merged_pretrain_preset,
+                inputs=[],
+                outputs=optimization_preset_outputs,
+            )
+            reset_opt_defaults_btn.click(
+                fn=reset_optimization_defaults,
+                inputs=[],
+                outputs=optimization_preset_outputs,
+            )
 
         def enforce_terms(state, terms_accepted, *args):
             reset_buttons = (gr.update(visible=True), gr.update(visible=False))
@@ -1709,6 +1789,7 @@ def train_tab():
                     mrd_warmup_epochs,
                     torch_compile,
                     auto_scale_lr,
+                    learning_rate,
                 ],
                 outputs=[train_output_info, train_button, stop_train_button],
                 **queue_options,
