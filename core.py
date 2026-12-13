@@ -532,6 +532,7 @@ def run_train_script(
     freeze_g_epochs: int = 0,
     mrd_weight: float = 0.25,
     torch_compile_mode: str = "default",
+    align_enc_q_epochs: int = 0,
 ):
     if pretrained:
         if not custom_pretrained:
@@ -613,6 +614,8 @@ def run_train_script(
                 float(learning_rate),
                 "--freeze-g-epochs",
                 max(0, int(freeze_g_epochs)),
+                "--align-enc-q-epochs",
+                max(0, int(align_enc_q_epochs)),
             ],
         ),
     ]
@@ -1340,6 +1343,12 @@ def extract(**kwargs):
     default=0,
     help="Freeze Generator and warm up Discriminator only for the first N epochs (0 disables).",
 )
+@click.option(
+    "--align-enc-q-epochs",
+    type=int,
+    default=0,
+    help="Train only enc_q (mel+kl) + D for the first N epochs to align posterior latent space.",
+)
 def train(**kwargs):
     """Train an RVC model."""
     result = run_train_script(
@@ -1379,6 +1388,7 @@ def train(**kwargs):
         freeze_g_epochs=kwargs["freeze_g_epochs"],
         mrd_weight=kwargs["mrd_weight"],
         torch_compile_mode=kwargs["torch_compile_mode"],
+        align_enc_q_epochs=kwargs["align_enc_q_epochs"],
     )
     click.echo(result)
 

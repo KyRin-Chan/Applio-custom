@@ -113,6 +113,7 @@ def _parse_extra_train_args(argv):
     parser.add_argument("--auto-scale-lr", type=_strtobool, default=False)
     parser.add_argument("--learning-rate", type=float, default=0.0)
     parser.add_argument("--freeze-g-epochs", type=int, default=0)
+    parser.add_argument("--align-enc-q-epochs", type=int, default=0)
     parser.add_argument(
         "--optimizer",
         type=str,
@@ -146,6 +147,7 @@ g_lr_coeff = extra_args.g_lr_coeff
 auto_scale_lr = extra_args.auto_scale_lr
 custom_learning_rate = float(extra_args.learning_rate)
 freeze_g_epochs = max(0, int(extra_args.freeze_g_epochs))
+align_enc_q_epochs = max(0, int(extra_args.align_enc_q_epochs))
 d_step_per_g_step = 1
 multiscale_mel_loss = extra_args.multiscale_mel_loss
 use_cosine_lr = extra_args.use_cosine_lr
@@ -1036,8 +1038,33 @@ def run(
 
     async_io = AsyncTrainIO() if rank == 0 else None
     try:
+        was_aligning_enc_q = False
         for epoch in range(epoch_str, total_epoch + 1):
-            freeze_g_this_epoch = freeze_g_epochs > 0 and epoch <= freeze_g_epochs
+            align_enc_q_this_epoch = align_enc_q_epochs > 0 and epoch <= align_enc_q_epochs
+            freeze_g_this_epoch = (
+                (not align_enc_q_this_epoch)
+                and freeze_g_epochs > 0
+                and epoch <= freeze_g_epochs
+            )
+            raw_g = net_g.module if hasattr(net_g, "module") else net_g
+            if align_enc_q_this_epoch:
+                for name, p in raw_g.named_parameters():
+                    p.requires_grad_(name.startswith("enc_q."))
+                was_aligning_enc_q = True
+            elif was_aligning_enc_q:
+                for p in raw_g.parameters():
+                    p.requires_grad_(True)
+                optim_g.state.clear()
+                if ema_g is not None:
+                    ema_g.reset_from_model(net_g)
+                was_aligning_enc_q = False
+                if rank == 0:
+                    ema_note = " and reset EMA" if ema_g is not None else ""
+                    print(
+                        "enc_q posterior alignment warmup finished; "
+                        f"unfroze the full generator, reset optim_g state{ema_note}.",
+                        flush=True,
+                    )
             train_and_evaluate(
                 rank,
                 epoch,
@@ -1061,9 +1088,10 @@ def run(
                 mrd_start_epoch=mrd_start_epoch,
                 freeze_g=freeze_g_this_epoch,
                 compile_mode=active_compile_mode,
+                align_enc_q=align_enc_q_this_epoch,
             )
 
-            if not freeze_g_this_epoch:
+            if not freeze_g_this_epoch and not align_enc_q_this_epoch:
                 scheduler_g.step()
             scheduler_d.step()
     finally:
@@ -1096,6 +1124,7 @@ def train_and_evaluate(
     mrd_start_epoch=1,
     freeze_g: bool = False,
     compile_mode: str = None,
+    align_enc_q: bool = False,
 ):
     """
     Trains and evaluates the model for one epoch.
@@ -1116,6 +1145,10 @@ def train_and_evaluate(
     if rank == 0 and freeze_g:
         print(
             f"Freeze G (D-only warmup): epoch={epoch}/{freeze_g_epochs} - training Discriminator only."
+        )
+    if rank == 0 and align_enc_q:
+        print(
+            f"Align enc_q (posterior warmup): epoch={epoch}/{align_enc_q_epochs} - training enc_q (mel+kl) + Discriminator; enc_p/flow/dec/emb_g frozen."
         )
 
     if epoch == 1:
@@ -1325,6 +1358,16 @@ def train_and_evaluate(
                             model_output = net_g(
                                 phone, phone_lengths, pitch, pitchf, spec, spec_lengths, sid
                             )
+                elif (
+                    align_enc_q
+                    and uses_cudagraphs
+                    and hasattr(torch, "compiler")
+                    and hasattr(torch.compiler, "set_stance")
+                ):
+                    with torch.compiler.set_stance("force_eager"):
+                        model_output = net_g(
+                            phone, phone_lengths, pitch, pitchf, spec, spec_lengths, sid
+                        )
                 else:
                     model_output = net_g(
                         phone, phone_lengths, pitch, pitchf, spec, spec_lengths, sid
@@ -1377,47 +1420,77 @@ def train_and_evaluate(
                 net_d.requires_grad_(False)
 
             if not freeze_g:
-                with torch.amp.autocast(
-                    device_type="cuda", enabled=use_amp, dtype=train_dtype
-                ):
-                    # Generator backward and update
-                    _, y_d_hat_g, fmap_r, fmap_g = net_d(
-                        wave, y_hat, detach_real=True, skip_mrd=skip_mrd_for_g
-                    )
+                if align_enc_q:
+                    raw_g = net_g.module if hasattr(net_g, "module") else net_g
+                    with torch.amp.autocast(device_type=amp_device_type, enabled=False):
+                        if multiscale_mel_loss:
+                            loss_mel = (
+                                fn_mel_loss(wave.float(), y_hat.float())
+                                * config.train.c_mel
+                                / 3.0
+                            )
+                        else:
+                            wave_mel = mel_spectrogram_torch(
+                                wave.float().squeeze(1), config.data.filter_length,
+                                config.data.n_mel_channels, config.data.sample_rate,
+                                config.data.hop_length, config.data.win_length,
+                                config.data.mel_fmin, config.data.mel_fmax,
+                            )
+                            y_hat_mel = mel_spectrogram_torch(
+                                y_hat.float().squeeze(1), config.data.filter_length,
+                                config.data.n_mel_channels, config.data.sample_rate,
+                                config.data.hop_length, config.data.win_length,
+                                config.data.mel_fmin, config.data.mel_fmax,
+                            )
+                            loss_mel = fn_mel_loss(wave_mel, y_hat_mel) * config.train.c_mel
+                        loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask) * config.train.c_kl
+                        loss_fm = torch.zeros((), device=device)
+                        loss_gen = torch.zeros((), device=device)
+                        loss_gen_all = loss_mel + loss_kl
+                    grad_params_g = raw_g.enc_q.parameters()
+                else:
+                    with torch.amp.autocast(
+                        device_type="cuda", enabled=use_amp, dtype=train_dtype
+                    ):
+                        # Generator backward and update
+                        _, y_d_hat_g, fmap_r, fmap_g = net_d(
+                            wave, y_hat, detach_real=True, skip_mrd=skip_mrd_for_g
+                        )
 
-                with torch.amp.autocast(device_type=amp_device_type, enabled=False):
-                    if multiscale_mel_loss:
-                        loss_mel = (
-                            fn_mel_loss(wave.float(), y_hat.float())
-                            * config.train.c_mel
-                            / 3.0
-                        )
-                    else:
-                        wave_mel = mel_spectrogram_torch(
-                            wave.float().squeeze(1),
-                            config.data.filter_length,
-                            config.data.n_mel_channels,
-                            config.data.sample_rate,
-                            config.data.hop_length,
-                            config.data.win_length,
-                            config.data.mel_fmin,
-                            config.data.mel_fmax,
-                        )
-                        y_hat_mel = mel_spectrogram_torch(
-                            y_hat.float().squeeze(1),
-                            config.data.filter_length,
-                            config.data.n_mel_channels,
-                            config.data.sample_rate,
-                            config.data.hop_length,
-                            config.data.win_length,
-                            config.data.mel_fmin,
-                            config.data.mel_fmax,
-                        )
-                        loss_mel = fn_mel_loss(wave_mel, y_hat_mel) * config.train.c_mel
-                    loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask) * config.train.c_kl
-                    loss_fm = feature_loss(fmap_r, fmap_g, weights=g_fm_weights)
-                    loss_gen, _ = generator_loss(y_d_hat_g, weights=g_adv_weights)
-                    loss_gen_all = loss_gen + loss_fm + loss_mel + loss_kl
+                    with torch.amp.autocast(device_type=amp_device_type, enabled=False):
+                        if multiscale_mel_loss:
+                            loss_mel = (
+                                fn_mel_loss(wave.float(), y_hat.float())
+                                * config.train.c_mel
+                                / 3.0
+                            )
+                        else:
+                            wave_mel = mel_spectrogram_torch(
+                                wave.float().squeeze(1),
+                                config.data.filter_length,
+                                config.data.n_mel_channels,
+                                config.data.sample_rate,
+                                config.data.hop_length,
+                                config.data.win_length,
+                                config.data.mel_fmin,
+                                config.data.mel_fmax,
+                            )
+                            y_hat_mel = mel_spectrogram_torch(
+                                y_hat.float().squeeze(1),
+                                config.data.filter_length,
+                                config.data.n_mel_channels,
+                                config.data.sample_rate,
+                                config.data.hop_length,
+                                config.data.win_length,
+                                config.data.mel_fmin,
+                                config.data.mel_fmax,
+                            )
+                            loss_mel = fn_mel_loss(wave_mel, y_hat_mel) * config.train.c_mel
+                        loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask) * config.train.c_kl
+                        loss_fm = feature_loss(fmap_r, fmap_g, weights=g_fm_weights)
+                        loss_gen, _ = generator_loss(y_d_hat_g, weights=g_adv_weights)
+                        loss_gen_all = loss_gen + loss_fm + loss_mel + loss_kl
+                    grad_params_g = net_g.parameters()
 
                 optim_g.zero_grad(set_to_none=True)
                 g_step_applied = True
@@ -1441,10 +1514,10 @@ def train_and_evaluate(
                     scaler.unscale_(optim_g)
                     if grad_clip_g > 0:
                         grad_norm_g = torch.nn.utils.clip_grad_norm_(
-                            net_g.parameters(), grad_clip_g
+                            grad_params_g, grad_clip_g
                         ).detach()
                     else:
-                        grad_norm_g = commons.grad_norm_tensor(net_g.parameters())
+                        grad_norm_g = commons.grad_norm_tensor(grad_params_g)
                     g_step_before = _get_optim_step(optim_g)
                     scaler.step(optim_g)
                     g_step_after = _get_optim_step(optim_g)
@@ -1454,13 +1527,13 @@ def train_and_evaluate(
                     loss_gen_all.backward()
                     if grad_clip_g > 0:
                         grad_norm_g = torch.nn.utils.clip_grad_norm_(
-                            net_g.parameters(), grad_clip_g
+                            grad_params_g, grad_clip_g
                         ).detach()
                     else:
-                        grad_norm_g = commons.grad_norm_tensor(net_g.parameters())
+                        grad_norm_g = commons.grad_norm_tensor(grad_params_g)
                     optim_g.step()
 
-                if ema_g is not None and g_step_applied:
+                if ema_g is not None and g_step_applied and not align_enc_q:
                     ema_g.update(net_g, step=global_step + 1)
 
                 net_d.requires_grad_(True)
@@ -1695,6 +1768,12 @@ def train_and_evaluate(
             record += (
                 f" | [D-only warmup {epoch}/{freeze_g_epochs}]"
                 f" | d_loss={round(loss_disc.detach().item(), 3)}"
+            )
+        if align_enc_q:
+            record += f" | [enc_q align {epoch}/{align_enc_q_epochs}]"
+            record += (
+                f" | mel_loss={round(loss_mel.detach().item(), 3)}"
+                f" | kl_loss={round(loss_kl.detach().item(), 3)}"
             )
         print(record, flush=True)
 

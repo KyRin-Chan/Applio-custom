@@ -94,6 +94,8 @@
     "Click the refresh button to see the pretrained file in the dropdown menu.": "点击刷新按钮以在下拉菜单中查看预训练文件。",
     "Clipping": "削波",
     "Clipping Threshold": "削波阈值",
+    "Align enc_q Warmup Epochs": "enc_q 后验对齐预热轮数",
+    "Freeze enc_p/flow/dec/emb_g and train only enc_q (mel+kl) + Discriminator for the first N epochs to align posterior latent space before full fine-tuning (8-12 recommended for merged infer pretrains; 0 disables).": "前 N 轮冻结 enc_p/flow/dec/emb_g，仅训练 enc_q（mel+kl）和判别器，以在完整微调前对齐后验潜空间（合并推理预训练模型建议设置为 8–12；0 表示禁用）。",
     "Compile fixed-shape net_g.dec and net_d with torch.compile to reduce CPU kernel launch overhead on Linux/CUDA (~30-60s warmup on epoch 1).": "使用 torch.compile 编译固定形状的 net_g.dec 和 net_d，以减少 Linux/CUDA 上的 CPU kernel 发射开销（第 1 个 epoch 需约 30-60 秒编译预热）。",
     "Compressor": "压缩器",
     "Compressor Attack ms": "压缩器启动时间（毫秒）",

@@ -1343,6 +1343,14 @@ def train_tab():
                             minimum=0,
                             interactive=True,
                         )
+                        align_enc_q_epochs = gr.Number(
+                            label=i18n("Align enc_q Warmup Epochs"),
+                            info=i18n("Freeze enc_p/flow/dec/emb_g and train only enc_q (mel+kl) + Discriminator for the first N epochs to align posterior latent space before full fine-tuning (8-12 recommended for merged infer pretrains; 0 disables)."),
+                            value=0,
+                            precision=0,
+                            minimum=0,
+                            interactive=True,
+                        )
                         cosine_eta_min = gr.Number(
                             label=i18n("Cosine Min LR (eta_min)"),
                             info=i18n(
@@ -1468,7 +1476,8 @@ def train_tab():
                     500.0,
                     50.0,
                     False,
-                    5,
+                    0,
+                    10,
                 )
 
             def reset_optimization_defaults():
@@ -1488,6 +1497,7 @@ def train_tab():
                     0.0,
                     False,
                     0,
+                    0,
                 )
 
             optimization_preset_outputs = [
@@ -1505,6 +1515,7 @@ def train_tab():
                 grad_clip_d,
                 use_mrd_hybrid,
                 freeze_g_epochs,
+                align_enc_q_epochs,
             ]
             apply_merged_pretrain_preset_btn.click(
                 fn=apply_merged_pretrain_preset,
@@ -1527,8 +1538,13 @@ def train_tab():
 
             def train(*params):
                 gr.Info(i18n("Training started..."))
-                compile_mode = params[-1]
-                return run_train_script(*params[:-1], torch_compile_mode=compile_mode)
+                align_enc_q = params[-1]
+                compile_mode = params[-2]
+                return run_train_script(
+                    *params[:-2],
+                    torch_compile_mode=compile_mode,
+                    align_enc_q_epochs=align_enc_q,
+                )
 
             # This runs only when the queued training request actually starts.
             # A single callback also snapshots all settings at the original click.
@@ -1818,6 +1834,7 @@ def train_tab():
                     learning_rate,
                     freeze_g_epochs,
                     torch_compile_mode,
+                    align_enc_q_epochs,
                 ],
                 outputs=[train_output_info, train_button, stop_train_button],
                 **queue_options,
