@@ -396,11 +396,11 @@ class HiFiGANMRFGenerator(torch.nn.Module):
             ):
                 f0 = self.f0_upsample(f0.float()[:, None, :]).transpose(-1, -2)
                 har_source, _, _ = self.m_source(f0)
-                har_source = har_source.transpose(-1, -2)
+                har_source = har_source.squeeze(-1).unsqueeze(1)
         else:
             f0 = self.f0_upsample(f0[:, None, :]).transpose(-1, -2)
             har_source, _, _ = self.m_source(f0)
-            har_source = har_source.transpose(-1, -2)
+            har_source = har_source.squeeze(-1).unsqueeze(1)
         x = self.conv_pre(x)
 
         if g is not None:

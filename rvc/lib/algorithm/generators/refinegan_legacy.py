@@ -421,12 +421,12 @@ class RefineGANLegacyGenerator(nn.Module):
                     size=mel.shape[-1] * self.upp,
                     mode="linear",
                 )
-                har_source = self.m_source(f0.transpose(1, 2)).transpose(1, 2)
+                har_source = self.m_source(f0.transpose(1, 2)).squeeze(-1).unsqueeze(1)
         else:
             f0 = F.interpolate(
                 f0.unsqueeze(1), size=mel.shape[-1] * self.upp, mode="linear"
             )
-            har_source = self.m_source(f0.transpose(1, 2)).transpose(1, 2)
+            har_source = self.m_source(f0.transpose(1, 2)).squeeze(-1).unsqueeze(1)
 
         x = self.pre_conv(har_source)
         x = F.interpolate(x, size=mel.shape[-1], mode="linear")

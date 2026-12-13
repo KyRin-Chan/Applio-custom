@@ -434,14 +434,14 @@ class RefineGANGenerator(nn.Module):
                     f0.float().unsqueeze(1), size=f0_size * self.upp, mode="linear"
                 )
                 # get f0 turned into sines harmonics
-                har_source = self.m_source(f0.transpose(1, 2)).transpose(1, 2)
+                har_source = self.m_source(f0.transpose(1, 2)).squeeze(-1).unsqueeze(1)
         else:
             # change f0 helper to full size
             f0 = F.interpolate(
                 f0.unsqueeze(1), size=f0_size * self.upp, mode="linear"
             )
             # get f0 turned into sines harmonics
-            har_source = self.m_source(f0.transpose(1, 2)).transpose(1, 2)
+            har_source = self.m_source(f0.transpose(1, 2)).squeeze(-1).unsqueeze(1)
         # prepare for fusion to mel
         x = self.pre_conv(har_source)
         # downsampled/upchanneled versions for each upscale
