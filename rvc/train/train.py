@@ -120,8 +120,8 @@ def _parse_extra_train_args(argv):
     parser.add_argument(
         "--torch-compile-mode",
         type=str,
-        default="reduce-overhead",
-        choices=["reduce-overhead", "default", "max-autotune-no-cudagraphs"],
+        default="default",
+        choices=["default", "reduce-overhead", "max-autotune-no-cudagraphs"],
     )
     args, unknown = parser.parse_known_args(argv)
     if unknown:
@@ -871,6 +871,7 @@ def run(
     else:
         mrd_start_epoch = 1
 
+    active_compile_mode = None
     if use_torch_compile:
         if device.type == "cuda" and not is_amd and hasattr(net_d, "compile"):
             effective_compile_mode = torch_compile_mode
@@ -912,6 +913,7 @@ def run(
                         torch._dynamo.config.suppress_errors = True
                     raw_g.dec.compile(mode=effective_compile_mode)
                     raw_d.compile(mode=effective_compile_mode)
+                    active_compile_mode = effective_compile_mode
                     if rank == 0:
                         print(
                             f"Enabled targeted torch.compile (mode='{effective_compile_mode}') for net_g.dec and net_d."
@@ -1034,6 +1036,7 @@ def run(
                 disc_version_name=effective_disc_version,
                 mrd_start_epoch=mrd_start_epoch,
                 freeze_g=freeze_g_this_epoch,
+                compile_mode=active_compile_mode,
             )
 
             if not freeze_g_this_epoch:
@@ -1068,6 +1071,7 @@ def train_and_evaluate(
     disc_version_name=disc_version,
     mrd_start_epoch=1,
     freeze_g: bool = False,
+    compile_mode: str = None,
 ):
     """
     Trains and evaluates the model for one epoch.
@@ -1191,10 +1195,11 @@ def train_and_evaluate(
 
     epoch_recorder = EpochRecorder()
     num_batches = max(1, len(train_loader))
+    uses_cudagraphs = compile_mode == "reduce-overhead"
     mark_cudagraph_step_begin = (
         torch.compiler.cudagraph_mark_step_begin
         if (
-            use_torch_compile
+            uses_cudagraphs
             and device.type == "cuda"
             and hasattr(torch, "compiler")
             and hasattr(torch.compiler, "cudagraph_mark_step_begin")
@@ -1240,10 +1245,24 @@ def train_and_evaluate(
             ):
                 # Forward pass
                 if freeze_g:
-                    with torch.no_grad():
-                        model_output = net_g(
-                            phone, phone_lengths, pitch, pitchf, spec, spec_lengths, sid
-                        )
+                    if (
+                        uses_cudagraphs
+                        and hasattr(torch, "compiler")
+                        and hasattr(torch.compiler, "set_stance")
+                    ):
+                        stance_context = torch.compiler.set_stance("force_eager")
+                    else:
+                        stance_context = None
+                    if stance_context is not None:
+                        with stance_context, torch.no_grad():
+                            model_output = net_g(
+                                phone, phone_lengths, pitch, pitchf, spec, spec_lengths, sid
+                            )
+                    else:
+                        with torch.no_grad():
+                            model_output = net_g(
+                                phone, phone_lengths, pitch, pitchf, spec, spec_lengths, sid
+                            )
                 else:
                     model_output = net_g(
                         phone, phone_lengths, pitch, pitchf, spec, spec_lengths, sid

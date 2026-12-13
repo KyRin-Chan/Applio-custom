@@ -531,7 +531,7 @@ def run_train_script(
     learning_rate: float = 0.0,
     freeze_g_epochs: int = 0,
     mrd_weight: float = 0.25,
-    torch_compile_mode: str = "reduce-overhead",
+    torch_compile_mode: str = "default",
 ):
     if pretrained:
         if not custom_pretrained:
@@ -1319,9 +1319,9 @@ def extract(**kwargs):
 )
 @click.option(
     "--torch-compile-mode",
-    type=click.Choice(["reduce-overhead", "default", "max-autotune-no-cudagraphs"]),
-    default="reduce-overhead",
-    help="torch.compile mode for net_g.dec and net_d ('reduce-overhead' enables CUDA Graph Trees on Linux/CUDA).",
+    type=click.Choice(["default", "reduce-overhead", "max-autotune-no-cudagraphs"]),
+    default="default",
+    help="torch.compile mode for net_g.dec and net_d: 'default' uses Triton fusion without CUDA Graph private-pool overhead; 'reduce-overhead' enables CUDA Graph Trees and needs extra VRAM headroom.",
 )
 @click.option(
     "--auto-scale-lr/--no-auto-scale-lr",

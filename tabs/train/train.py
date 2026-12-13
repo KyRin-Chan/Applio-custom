@@ -1434,10 +1434,22 @@ def train_tab():
                         torch_compile = gr.Checkbox(
                             label=i18n("Torch Compile (Decoder & Discriminator)"),
                             info=i18n(
-                                "Compile fixed-shape net_g.dec and net_d with torch.compile to reduce CPU kernel launch overhead. Uses reduce-overhead (CUDA Graph Trees) on Linux/CUDA; automatically falls back to default on Windows or when gradient checkpointing is enabled (~30-60s warmup on epoch 1)."
+                                "Compile fixed-shape net_g.dec and net_d with torch.compile. The memory-safe default mode uses Triton fusion; reduce-overhead (CUDA Graph Trees) needs extra VRAM headroom."
                             ),
                             value=False,
                             interactive=True,
+                        )
+                        torch_compile_mode = gr.Dropdown(
+                            label=i18n("Torch Compile Mode"),
+                            choices=["default", "reduce-overhead", "max-autotune-no-cudagraphs"],
+                            value="default",
+                            visible=False,
+                            interactive=True,
+                        )
+                        torch_compile.change(
+                            fn=lambda enabled: gr.update(visible=bool(enabled)),
+                            inputs=[torch_compile],
+                            outputs=[torch_compile_mode],
                         )
 
             def apply_merged_pretrain_preset():
@@ -1515,7 +1527,8 @@ def train_tab():
 
             def train(*params):
                 gr.Info(i18n("Training started..."))
-                return run_train_script(*params)
+                compile_mode = params[-1]
+                return run_train_script(*params[:-1], torch_compile_mode=compile_mode)
 
             # This runs only when the queued training request actually starts.
             # A single callback also snapshots all settings at the original click.
@@ -1804,6 +1817,7 @@ def train_tab():
                     auto_scale_lr,
                     learning_rate,
                     freeze_g_epochs,
+                    torch_compile_mode,
                 ],
                 outputs=[train_output_info, train_button, stop_train_button],
                 **queue_options,
