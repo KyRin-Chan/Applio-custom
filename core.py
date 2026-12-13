@@ -529,6 +529,7 @@ def run_train_script(
     torch_compile: bool = False,
     auto_scale_lr: bool = False,
     learning_rate: float = 0.0,
+    freeze_g_epochs: int = 0,
     mrd_weight: float = 0.25,
 ):
     if pretrained:
@@ -607,6 +608,8 @@ def run_train_script(
                 auto_scale_lr,
                 "--learning-rate",
                 float(learning_rate),
+                "--freeze-g-epochs",
+                max(0, int(freeze_g_epochs)),
             ],
         ),
     ]
@@ -1322,6 +1325,12 @@ def extract(**kwargs):
     default=0.0,
     help="Base learning rate override (0 uses config default 1e-4).",
 )
+@click.option(
+    "--freeze-g-epochs",
+    type=int,
+    default=0,
+    help="Freeze Generator and warm up Discriminator only for the first N epochs (0 disables).",
+)
 def train(**kwargs):
     """Train an RVC model."""
     result = run_train_script(
@@ -1358,6 +1367,7 @@ def train(**kwargs):
         torch_compile=kwargs["torch_compile"],
         auto_scale_lr=kwargs["auto_scale_lr"],
         learning_rate=kwargs["learning_rate"],
+        freeze_g_epochs=kwargs["freeze_g_epochs"],
         mrd_weight=kwargs["mrd_weight"],
     )
     click.echo(result)

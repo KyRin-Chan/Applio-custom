@@ -1333,6 +1333,16 @@ def train_tab():
                             minimum=0,
                             interactive=True,
                         )
+                        freeze_g_epochs = gr.Number(
+                            label=i18n("Freeze G / D Warmup Epochs"),
+                            info=i18n(
+                                "Freeze Generator and train Discriminator only for the first N epochs (5-10 recommended for merged G/D pretrains; 0 disables)."
+                            ),
+                            value=0,
+                            precision=0,
+                            minimum=0,
+                            interactive=True,
+                        )
                         cosine_eta_min = gr.Number(
                             label=i18n("Cosine Min LR (eta_min)"),
                             info=i18n(
@@ -1446,6 +1456,7 @@ def train_tab():
                     500.0,
                     50.0,
                     False,
+                    5,
                 )
 
             def reset_optimization_defaults():
@@ -1464,6 +1475,7 @@ def train_tab():
                     0.0,
                     0.0,
                     False,
+                    0,
                 )
 
             optimization_preset_outputs = [
@@ -1480,6 +1492,7 @@ def train_tab():
                 grad_clip_g,
                 grad_clip_d,
                 use_mrd_hybrid,
+                freeze_g_epochs,
             ]
             apply_merged_pretrain_preset_btn.click(
                 fn=apply_merged_pretrain_preset,
@@ -1790,6 +1803,7 @@ def train_tab():
                     torch_compile,
                     auto_scale_lr,
                     learning_rate,
+                    freeze_g_epochs,
                 ],
                 outputs=[train_output_info, train_button, stop_train_button],
                 **queue_options,

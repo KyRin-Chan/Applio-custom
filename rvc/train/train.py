@@ -103,6 +103,7 @@ def _parse_extra_train_args(argv):
     parser.add_argument("--g-lr-coeff", type=float, default=1.0)
     parser.add_argument("--auto-scale-lr", type=_strtobool, default=False)
     parser.add_argument("--learning-rate", type=float, default=0.0)
+    parser.add_argument("--freeze-g-epochs", type=int, default=0)
     parser.add_argument(
         "--optimizer",
         type=str,
@@ -129,6 +130,7 @@ d_lr_coeff = extra_args.d_lr_coeff
 g_lr_coeff = extra_args.g_lr_coeff
 auto_scale_lr = extra_args.auto_scale_lr
 custom_learning_rate = float(extra_args.learning_rate)
+freeze_g_epochs = max(0, int(extra_args.freeze_g_epochs))
 d_step_per_g_step = 1
 multiscale_mel_loss = extra_args.multiscale_mel_loss
 use_cosine_lr = extra_args.use_cosine_lr
@@ -983,6 +985,7 @@ def run(
     async_io = AsyncTrainIO() if rank == 0 else None
     try:
         for epoch in range(epoch_str, total_epoch + 1):
+            freeze_g_this_epoch = freeze_g_epochs > 0 and epoch <= freeze_g_epochs
             train_and_evaluate(
                 rank,
                 epoch,
@@ -1004,9 +1007,11 @@ def run(
                 vocoder_name=effective_vocoder,
                 disc_version_name=effective_disc_version,
                 mrd_start_epoch=mrd_start_epoch,
+                freeze_g=freeze_g_this_epoch,
             )
 
-            scheduler_g.step()
+            if not freeze_g_this_epoch:
+                scheduler_g.step()
             scheduler_d.step()
     finally:
         if async_io is not None:
@@ -1036,6 +1041,7 @@ def train_and_evaluate(
     vocoder_name=vocoder,
     disc_version_name=disc_version,
     mrd_start_epoch=1,
+    freeze_g: bool = False,
 ):
     """
     Trains and evaluates the model for one epoch.
@@ -1052,6 +1058,11 @@ def train_and_evaluate(
         use_cpu (bool): Whether to use CPU for training.
     """
     global global_step, lowest_value, loss_disc
+
+    if rank == 0 and freeze_g:
+        print(
+            f"Freeze G (D-only warmup): epoch={epoch}/{freeze_g_epochs} - training Discriminator only."
+        )
 
     if epoch == 1:
         lowest_value = {"step": 0, "value": float("inf"), "epoch": 0}
@@ -1189,9 +1200,15 @@ def train_and_evaluate(
                 device_type="cuda", enabled=use_amp, dtype=train_dtype
             ):
                 # Forward pass
-                model_output = net_g(
-                    phone, phone_lengths, pitch, pitchf, spec, spec_lengths, sid
-                )
+                if freeze_g:
+                    with torch.no_grad():
+                        model_output = net_g(
+                            phone, phone_lengths, pitch, pitchf, spec, spec_lengths, sid
+                        )
+                else:
+                    model_output = net_g(
+                        phone, phone_lengths, pitch, pitchf, spec, spec_lengths, sid
+                    )
                 y_hat, ids_slice, x_mask, z_mask, (z, z_p, m_p, logs_p, m_q, logs_q) = (
                     model_output
                 )
@@ -1236,107 +1253,112 @@ def train_and_evaluate(
                         grad_norm_d = commons.grad_norm_tensor(net_d.parameters())
                     optim_d.step()
 
-            net_d.requires_grad_(False)
+            if not freeze_g:
+                net_d.requires_grad_(False)
 
-            with torch.amp.autocast(
-                device_type="cuda", enabled=use_amp, dtype=train_dtype
-            ):
-                # Generator backward and update
-                _, y_d_hat_g, fmap_r, fmap_g = net_d(
-                    wave, y_hat, detach_real=True, skip_mrd=skip_mrd_for_g
-                )
-
-            with torch.amp.autocast(device_type=amp_device_type, enabled=False):
-                if multiscale_mel_loss:
-                    loss_mel = (
-                        fn_mel_loss(wave.float(), y_hat.float())
-                        * config.train.c_mel
-                        / 3.0
+            if not freeze_g:
+                with torch.amp.autocast(
+                    device_type="cuda", enabled=use_amp, dtype=train_dtype
+                ):
+                    # Generator backward and update
+                    _, y_d_hat_g, fmap_r, fmap_g = net_d(
+                        wave, y_hat, detach_real=True, skip_mrd=skip_mrd_for_g
                     )
+
+                with torch.amp.autocast(device_type=amp_device_type, enabled=False):
+                    if multiscale_mel_loss:
+                        loss_mel = (
+                            fn_mel_loss(wave.float(), y_hat.float())
+                            * config.train.c_mel
+                            / 3.0
+                        )
+                    else:
+                        wave_mel = mel_spectrogram_torch(
+                            wave.float().squeeze(1),
+                            config.data.filter_length,
+                            config.data.n_mel_channels,
+                            config.data.sample_rate,
+                            config.data.hop_length,
+                            config.data.win_length,
+                            config.data.mel_fmin,
+                            config.data.mel_fmax,
+                        )
+                        y_hat_mel = mel_spectrogram_torch(
+                            y_hat.float().squeeze(1),
+                            config.data.filter_length,
+                            config.data.n_mel_channels,
+                            config.data.sample_rate,
+                            config.data.hop_length,
+                            config.data.win_length,
+                            config.data.mel_fmin,
+                            config.data.mel_fmax,
+                        )
+                        loss_mel = fn_mel_loss(wave_mel, y_hat_mel) * config.train.c_mel
+                    loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask) * config.train.c_kl
+                    loss_fm = feature_loss(fmap_r, fmap_g, weights=g_fm_weights)
+                    loss_gen, _ = generator_loss(y_d_hat_g, weights=g_adv_weights)
+                    loss_gen_all = loss_gen + loss_fm + loss_mel + loss_kl
+
+                optim_g.zero_grad(set_to_none=True)
+                g_step_applied = True
+                if train_dtype == torch.float16:
+                    def _get_optim_step(optim):
+                        for group in optim.param_groups:
+                            for p in group["params"]:
+                                if p.grad is not None:
+                                    state = optim.state.get(p)
+                                    if state and "step" in state:
+                                        step_val = state["step"]
+                                        return (
+                                            int(step_val.item())
+                                            if torch.is_tensor(step_val)
+                                            else int(step_val)
+                                        )
+                                    return 0
+                        return 0
+
+                    scaler.scale(loss_gen_all).backward()
+                    scaler.unscale_(optim_g)
+                    if grad_clip_g > 0:
+                        grad_norm_g = torch.nn.utils.clip_grad_norm_(
+                            net_g.parameters(), grad_clip_g
+                        ).detach()
+                    else:
+                        grad_norm_g = commons.grad_norm_tensor(net_g.parameters())
+                    g_step_before = _get_optim_step(optim_g)
+                    scaler.step(optim_g)
+                    g_step_after = _get_optim_step(optim_g)
+                    scaler.update()
+                    g_step_applied = g_step_after > g_step_before
                 else:
-                    wave_mel = mel_spectrogram_torch(
-                        wave.float().squeeze(1),
-                        config.data.filter_length,
-                        config.data.n_mel_channels,
-                        config.data.sample_rate,
-                        config.data.hop_length,
-                        config.data.win_length,
-                        config.data.mel_fmin,
-                        config.data.mel_fmax,
-                    )
-                    y_hat_mel = mel_spectrogram_torch(
-                        y_hat.float().squeeze(1),
-                        config.data.filter_length,
-                        config.data.n_mel_channels,
-                        config.data.sample_rate,
-                        config.data.hop_length,
-                        config.data.win_length,
-                        config.data.mel_fmin,
-                        config.data.mel_fmax,
-                    )
-                    loss_mel = fn_mel_loss(wave_mel, y_hat_mel) * config.train.c_mel
-                loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask) * config.train.c_kl
-                loss_fm = feature_loss(fmap_r, fmap_g, weights=g_fm_weights)
-                loss_gen, _ = generator_loss(y_d_hat_g, weights=g_adv_weights)
-                loss_gen_all = loss_gen + loss_fm + loss_mel + loss_kl
+                    loss_gen_all.backward()
+                    if grad_clip_g > 0:
+                        grad_norm_g = torch.nn.utils.clip_grad_norm_(
+                            net_g.parameters(), grad_clip_g
+                        ).detach()
+                    else:
+                        grad_norm_g = commons.grad_norm_tensor(net_g.parameters())
+                    optim_g.step()
 
-            optim_g.zero_grad(set_to_none=True)
-            g_step_applied = True
-            if train_dtype == torch.float16:
-                def _get_optim_step(optim):
-                    for group in optim.param_groups:
-                        for p in group["params"]:
-                            if p.grad is not None:
-                                state = optim.state.get(p)
-                                if state and "step" in state:
-                                    step_val = state["step"]
-                                    return (
-                                        int(step_val.item())
-                                        if torch.is_tensor(step_val)
-                                        else int(step_val)
-                                    )
-                                return 0
-                    return 0
+                if ema_g is not None and g_step_applied:
+                    ema_g.update(net_g, step=global_step + 1)
 
-                scaler.scale(loss_gen_all).backward()
-                scaler.unscale_(optim_g)
-                if grad_clip_g > 0:
-                    grad_norm_g = torch.nn.utils.clip_grad_norm_(
-                        net_g.parameters(), grad_clip_g
-                    ).detach()
-                else:
-                    grad_norm_g = commons.grad_norm_tensor(net_g.parameters())
-                g_step_before = _get_optim_step(optim_g)
-                scaler.step(optim_g)
-                g_step_after = _get_optim_step(optim_g)
+                net_d.requires_grad_(True)
+            elif train_dtype == torch.float16:
                 scaler.update()
-                g_step_applied = g_step_after > g_step_before
-            else:
-                loss_gen_all.backward()
-                if grad_clip_g > 0:
-                    grad_norm_g = torch.nn.utils.clip_grad_norm_(
-                        net_g.parameters(), grad_clip_g
-                    ).detach()
-                else:
-                    grad_norm_g = commons.grad_norm_tensor(net_g.parameters())
-                optim_g.step()
-
-            if ema_g is not None and g_step_applied:
-                ema_g.update(net_g, step=global_step + 1)
-
-            net_d.requires_grad_(True)
 
             global_step += 1
 
             # queue for rolling losses over 50 steps
             avg_losses["grad_d_50"].append(grad_norm_d)
-            avg_losses["grad_g_50"].append(grad_norm_g)
             avg_losses["disc_loss_50"].append(loss_disc.detach())
-            avg_losses["adv_loss_50"].append(loss_gen.detach())
-            avg_losses["fm_loss_50"].append(loss_fm.detach())
-            avg_losses["kl_loss_50"].append(loss_kl.detach())
-            avg_losses["mel_loss_50"].append(loss_mel.detach())
-            avg_losses["gen_loss_50"].append(loss_gen_all.detach())
+            if not freeze_g:
+                avg_losses["grad_g_50"].append(grad_norm_g)
+                avg_losses["adv_loss_50"].append(loss_gen.detach())
+                avg_losses["fm_loss_50"].append(loss_fm.detach())
+                avg_losses["kl_loss_50"].append(loss_kl.detach())
+                avg_losses["mel_loss_50"].append(loss_mel.detach())
+                avg_losses["gen_loss_50"].append(loss_gen_all.detach())
 
             if rank == 0 and global_step % 50 == 0:
                 # logging rolling averages
@@ -1344,29 +1366,32 @@ def train_and_evaluate(
                     "grad_avg_50/norm_d": torch.mean(
                         torch.stack(list(avg_losses["grad_d_50"]))
                     ).item(),
-                    "grad_avg_50/norm_g": torch.mean(
-                        torch.stack(list(avg_losses["grad_g_50"]))
-                    ).item(),
                     "loss_avg_50/d/adv": torch.mean(
                         torch.stack(list(avg_losses["disc_loss_50"]))
                     ).item(),
-                    "loss_avg_50/g/adv": torch.mean(
-                        torch.stack(list(avg_losses["adv_loss_50"]))
-                    ).item(),
-                    "loss_avg_50/g/fm": torch.mean(
-                        torch.stack(list(avg_losses["fm_loss_50"]))
-                    ).item(),
-                    "loss_avg_50/g/kl": torch.mean(
-                        torch.stack(list(avg_losses["kl_loss_50"]))
-                    ).item(),
-                    "loss_avg_50/g/mel": torch.mean(
-                        torch.stack(list(avg_losses["mel_loss_50"]))
-                    ).item(),
-                    "loss_avg_50/g/total": torch.mean(
-                        torch.stack(list(avg_losses["gen_loss_50"]))
-                    ).item(),
                 }
-                if len(avg_losses["mel_loss_50"]) >= 50:
+                if avg_losses["gen_loss_50"]:
+                    scalar_dict.update({
+                        "grad_avg_50/norm_g": torch.mean(
+                            torch.stack(list(avg_losses["grad_g_50"]))
+                        ).item(),
+                        "loss_avg_50/g/adv": torch.mean(
+                            torch.stack(list(avg_losses["adv_loss_50"]))
+                        ).item(),
+                        "loss_avg_50/g/fm": torch.mean(
+                            torch.stack(list(avg_losses["fm_loss_50"]))
+                        ).item(),
+                        "loss_avg_50/g/kl": torch.mean(
+                            torch.stack(list(avg_losses["kl_loss_50"]))
+                        ).item(),
+                        "loss_avg_50/g/mel": torch.mean(
+                            torch.stack(list(avg_losses["mel_loss_50"]))
+                        ).item(),
+                        "loss_avg_50/g/total": torch.mean(
+                            torch.stack(list(avg_losses["gen_loss_50"]))
+                        ).item(),
+                    })
+                if not freeze_g and len(avg_losses["mel_loss_50"]) >= 50:
                     mel_50 = scalar_dict["loss_avg_50/g/mel"]
                     if mel_50 < lowest_value["value"]:
                         lowest_value = {
@@ -1446,17 +1471,20 @@ def train_and_evaluate(
         lr_d = optim_d.param_groups[0]["lr"]
 
         scalar_dict = {
-            "loss/g/total": float(loss_gen_all.detach().item()),
             "loss/d/adv": float(loss_disc.detach().item()),
             "learning_rate": float(lr),
             "learning_rate_d": float(lr_d),
             "grad/norm_d": float(grad_norm_d.detach().item()),
-            "grad/norm_g": float(grad_norm_g.detach().item()),
-            "loss/g/adv": float(loss_gen.detach().item()),
-            "loss/g/fm": float(loss_fm.detach().item()),
-            "loss/g/mel": float(loss_mel.detach().item()),
-            "loss/g/kl": float(loss_kl.detach().item()),
         }
+        if not freeze_g:
+            scalar_dict.update({
+                "loss/g/total": float(loss_gen_all.detach().item()),
+                "grad/norm_g": float(grad_norm_g.detach().item()),
+                "loss/g/adv": float(loss_gen.detach().item()),
+                "loss/g/fm": float(loss_fm.detach().item()),
+                "loss/g/mel": float(loss_mel.detach().item()),
+                "loss/g/kl": float(loss_kl.detach().item()),
+            })
 
         audio_dict = {}
         if epoch % save_every_epoch == 0:
@@ -1543,6 +1571,11 @@ def train_and_evaluate(
                 f" | best_mel_50={round(lowest_value['value'], 3)}"
                 f" (epoch {lowest_value['epoch']}, step {lowest_value['step']})"
             )
+        if freeze_g:
+            record += (
+                f" | [D-only warmup {epoch}/{freeze_g_epochs}]"
+                f" | d_loss={round(loss_disc.detach().item(), 3)}"
+            )
         print(record, flush=True)
 
         # Save weights every N epochs
@@ -1555,10 +1588,17 @@ def train_and_evaluate(
 
         # Check completion
         if epoch >= custom_total_epoch:
-            print(
-                f"Training has been successfully completed with {epoch} epoch, {global_step} steps and {round(scalar_dict['loss/g/total'], 3)} loss gen.",
-                flush=True,
-            )
+            gen_loss = scalar_dict.get("loss/g/total")
+            if gen_loss is None:
+                print(
+                    f"Training has been successfully completed with {epoch} epoch, {global_step} steps and {round(scalar_dict['loss/d/adv'], 3)} loss disc (G frozen).",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"Training has been successfully completed with {epoch} epoch, {global_step} steps and {round(gen_loss, 3)} loss gen.",
+                    flush=True,
+                )
             if lowest_value["step"] > 0:
                 print(
                     f"Lowest loss_avg_50/g/mel: {round(lowest_value['value'], 3)} at epoch {lowest_value['epoch']}, step {lowest_value['step']}",
