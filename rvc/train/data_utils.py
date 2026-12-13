@@ -24,7 +24,8 @@ class TextAudioLoaderMultiNSFsid(torch.utils.data.Dataset):
         hparams: Hyperparameters.
     """
 
-    def __init__(self, hparams):
+    def __init__(self, hparams, return_spec=True):
+        self.return_spec = bool(return_spec)
         self.audiopaths_and_text = load_filepaths_and_text(hparams.training_files)
         self.max_wav_value = hparams.max_wav_value
         self.sample_rate = hparams.sample_rate
@@ -103,18 +104,36 @@ class TextAudioLoaderMultiNSFsid(torch.utils.data.Dataset):
         dv = self.get_sid(dv)
 
         len_phone = phone.size()[0]
-        len_spec = spec.size()[-1]
+        if spec is None:
+            pad_len = int((self.filter_length - self.hop_length) / 2)
+            len_spec = max(
+                0,
+                ((wav.size(-1) + 2 * pad_len - self.filter_length) // self.hop_length)
+                + 1,
+            )
+        else:
+            len_spec = spec.size()[-1]
         len_pitch = pitch.size(0)
         len_pitchf = pitchf.size(0)
         len_min = min(len_phone, len_spec, len_pitch, len_pitchf)
-        if (
+        len_wav = len_min * self.hop_length
+        if spec is None:
+            if (
+                len_phone != len_min
+                or len_spec != len_min
+                or len_pitch != len_min
+                or len_pitchf != len_min
+            ):
+                wav = wav[:, :len_wav]
+                phone = phone[:len_min, :]
+                pitch = pitch[:len_min]
+                pitchf = pitchf[:len_min]
+        elif (
             len_phone != len_min
             or len_spec != len_min
             or len_pitch != len_min
             or len_pitchf != len_min
         ):
-            len_wav = len_min * self.hop_length
-
             spec = spec[:, :len_min]
             wav = wav[:, :len_wav]
 
@@ -160,6 +179,8 @@ class TextAudioLoaderMultiNSFsid(torch.utils.data.Dataset):
             )
         audio_norm = audio
         audio_norm = audio_norm.unsqueeze(0)
+        if not self.return_spec:
+            return None, audio_norm
         spec = spectrogram_torch(
             audio_norm,
             self.filter_length,
@@ -204,9 +225,15 @@ class TextAudioCollateMultiNSFsid:
         Args:
             batch (list): List of data samples.
         """
-        device = batch[0][0].device
-        sorted_batch = sorted(batch, key=lambda x: x[0].size(1), reverse=True)
-        spec_lens = [x[0].size(1) for x in sorted_batch]
+        has_spec = batch[0][0] is not None
+        if has_spec:
+            device = batch[0][0].device
+            sorted_batch = sorted(batch, key=lambda x: x[0].size(1), reverse=True)
+            spec_lens = [x[0].size(1) for x in sorted_batch]
+        else:
+            device = batch[0][1].device
+            sorted_batch = sorted(batch, key=lambda x: x[2].size(0), reverse=True)
+            spec_lens = [x[2].size(0) for x in sorted_batch]
         wave_lens = [x[1].size(1) for x in sorted_batch]
         phone_lens = [x[2].size(0) for x in sorted_batch]
         spec_lengths = torch.tensor(spec_lens, dtype=torch.long, device=device)
@@ -216,7 +243,9 @@ class TextAudioCollateMultiNSFsid:
             dtype=torch.long, device=device
         )
 
-        if min(spec_lens) == max(spec_lens):
+        if not has_spec:
+            spec_padded = None
+        elif min(spec_lens) == max(spec_lens):
             spec_padded = torch.stack([x[0] for x in sorted_batch], dim=0).to(
                 dtype=torch.float32
             )

@@ -1,5 +1,6 @@
 import os
 import sys
+import importlib.util
 
 sys.path.append(os.getcwd())
 from rvc.lib.terminal import capture_worker_output
@@ -38,6 +39,7 @@ from rvc.train.losses import discriminator_loss, feature_loss, generator_loss, k
 from rvc.train.mel_processing import (
     MultiScaleMelSpectrogramLoss,
     mel_spectrogram_torch,
+    spectrogram_torch,
     spec_to_mel_torch,
 )
 from rvc.train.optim_utils import (
@@ -67,6 +69,13 @@ import rvc.lib.zluda
 from rvc.lib.algorithm import commons
 from rvc.lib.user_config import load_config, get_logs_dir
 from rvc.train.process.extract_model import extract_model
+
+
+def _dataloader_worker_init_fn(worker_id):
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    torch.set_num_threads(1)
 
 # Parse command line arguments
 model_name = sys.argv[1]
@@ -494,7 +503,9 @@ def run(
         TextAudioLoaderMultiNSFsid,
     )
 
-    train_dataset = TextAudioLoaderMultiNSFsid(config.data)
+    train_dataset = TextAudioLoaderMultiNSFsid(
+        config.data, return_spec=(device.type != "cuda")
+    )
     collate_fn = TextAudioCollateMultiNSFsid()
     train_sampler = DistributedBucketSampler(
         train_dataset,
@@ -510,7 +521,7 @@ def run(
     elif sys.platform == "win32":
         num_workers = 4
     else:
-        num_workers = min(8, max(4, (os.cpu_count() or 4) // max(1, n_gpus)))
+        num_workers = min(4, max(2, (os.cpu_count() or 4) // max(1, n_gpus)))
 
     train_loader = DataLoader(
         train_dataset,
@@ -520,7 +531,8 @@ def run(
         collate_fn=collate_fn,
         batch_sampler=train_sampler,
         persistent_workers=True,
-        prefetch_factor=2 if device.type == "mps" else 8,
+        prefetch_factor=2 if device.type == "mps" else 4,
+        worker_init_fn=_dataloader_worker_init_fn,
     )
 
     # Validations
@@ -873,7 +885,13 @@ def run(
 
     active_compile_mode = None
     if use_torch_compile:
-        if device.type == "cuda" and not is_amd and hasattr(net_d, "compile"):
+        has_triton = importlib.util.find_spec("triton") is not None
+        if not has_triton:
+            if rank == 0:
+                print(
+                    "Warning: torch.compile requires Triton, which is not installed; continuing in eager mode."
+                )
+        elif device.type == "cuda" and not is_amd and hasattr(net_d, "compile"):
             effective_compile_mode = torch_compile_mode
             if effective_compile_mode == "reduce-overhead" and (
                 sys.platform == "win32" or checkpointing
@@ -909,8 +927,14 @@ def run(
                 raw_g = net_g.module if hasattr(net_g, "module") else net_g
                 raw_d = net_d.module if hasattr(net_d, "module") else net_d
                 try:
-                    if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "config"):
-                        torch._dynamo.config.suppress_errors = True
+                    if (
+                        hasattr(torch, "_inductor")
+                        and hasattr(torch._inductor, "config")
+                        and hasattr(torch._inductor.config, "compile_threads")
+                    ):
+                        torch._inductor.config.compile_threads = min(
+                            4, max(1, (os.cpu_count() or 4) // 2)
+                        )
                     raw_g.dec.compile(mode=effective_compile_mode)
                     raw_d.compile(mode=effective_compile_mode)
                     active_compile_mode = effective_compile_mode
@@ -1180,9 +1204,32 @@ def train_and_evaluate(
             )
             for idx in unique_indices:
                 sample = train_loader.dataset[idx]
-                cache[idx] = tuple(
-                    tensor.cuda(device_id, non_blocking=True) for tensor in sample
-                )
+                if sample[0] is None:
+                    _, wav, phone, pitch, pitchf, dv = sample
+                    wav_gpu, phone_gpu, pitch_gpu, pitchf_gpu, dv_gpu = (
+                        tensor.cuda(device_id, non_blocking=True)
+                        for tensor in (wav, phone, pitch, pitchf, dv)
+                    )
+                    with torch.no_grad():
+                        spec = spectrogram_torch(
+                            wav_gpu,
+                            config.data.filter_length,
+                            config.data.hop_length,
+                            config.data.win_length,
+                            center=False,
+                        ).squeeze(0)
+                    cache[idx] = (
+                        spec,
+                        wav_gpu,
+                        phone_gpu,
+                        pitch_gpu,
+                        pitchf_gpu,
+                        dv_gpu,
+                    )
+                else:
+                    cache[idx] = tuple(
+                        tensor.cuda(device_id, non_blocking=True) for tensor in sample
+                    )
         data_iterator = (
             (
                 batch_idx,
@@ -1220,9 +1267,14 @@ def train_and_evaluate(
     ) as pbar:
         for batch_idx, info in data_iterator:
             if device.type == "cuda" and not cache_data_in_gpu:
-                info = [tensor.cuda(device_id, non_blocking=True) for tensor in info]
+                info = [
+                    tensor.cuda(device_id, non_blocking=True)
+                    if tensor is not None
+                    else None
+                    for tensor in info
+                ]
             elif device.type != "cuda":
-                info = [tensor.to(device) for tensor in info]
+                info = [tensor.to(device) if tensor is not None else None for tensor in info]
             # else iterator is going thru a cached list with a device already assigned
 
             (
@@ -1236,6 +1288,16 @@ def train_and_evaluate(
                 wave_lengths,
                 sid,
             ) = info
+
+            if spec is None:
+                with torch.no_grad():
+                    spec = spectrogram_torch(
+                        wave.squeeze(1),
+                        config.data.filter_length,
+                        config.data.hop_length,
+                        config.data.win_length,
+                        center=False,
+                    )
 
             if mark_cudagraph_step_begin is not None:
                 mark_cudagraph_step_begin()
