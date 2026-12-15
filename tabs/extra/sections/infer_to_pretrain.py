@@ -45,6 +45,23 @@ def infer_to_pretrain_tab():
             copy_base_d = gr.Checkbox(label=i18n("Copy base D checkpoint"), value=True)
             run_verify = gr.Checkbox(label=i18n("Run V1–V4 verification"), value=True)
         single_speaker_mode.change(fn=lambda enabled: gr.update(interactive=enabled), inputs=single_speaker_mode, outputs=speaker_id)
+        with gr.Accordion(i18n("Advanced Module & Pitch-Range Blend"), open=False):
+            with gr.Row():
+                alpha_enc_p = gr.Slider(0, 1, value=1.0, step=0.05, label=i18n("Alpha enc_p"), info=i18n("1.0 = 100% inference-model weights; 0.0 = 100% base-model weights."))
+                alpha_flow = gr.Slider(0, 1, value=1.0, step=0.05, label=i18n("Alpha flow"), info=i18n("1.0 = 100% inference-model weights; 0.0 = 100% base-model weights."))
+                alpha_dec = gr.Slider(0, 1, value=1.0, step=0.05, label=i18n("Alpha dec"), info=i18n("1.0 = 100% inference-model weights; 0.0 = 100% base-model weights."))
+            with gr.Row():
+                alpha_m_source = gr.Slider(0, 1, value=1.0, step=0.05, label=i18n("Alpha dec.m_source"), info=i18n("1.0 = 100% inference-model weights; 0.0 = 100% base-model weights."))
+                alpha_emb_pitch = gr.Slider(0, 1, value=1.0, step=0.05, label=i18n("Alpha emb_pitch"), info=i18n("1.0 = 100% inference-model weights; 0.0 = 100% base-model weights."))
+            with gr.Row():
+                emb_pitch_range_blend = gr.Checkbox(label=i18n("Blend emb_pitch by pitch range"), value=False, info=i18n("Keep inference-model emb_pitch in the core Hz range, then smoothly transition to the edge coefficient outside it (12-bin transition by default)."))
+            with gr.Row():
+                emb_pitch_edge_alpha = gr.Slider(0, 1, value=0.0, step=0.05, label=i18n("emb_pitch edge alpha"), info=i18n("Blend weight outside the core range: 0.0 = base model; 1.0 = inference model."), interactive=False)
+                emb_pitch_core_min_hz = gr.Number(label=i18n("emb_pitch core minimum Hz"), value=110.0, minimum=1, info=i18n("Lower Hz limit of the core voiced pitch range."), interactive=False)
+                emb_pitch_core_max_hz = gr.Number(label=i18n("emb_pitch core maximum Hz"), value=440.0, minimum=1, info=i18n("Upper Hz limit of the core voiced pitch range."), interactive=False)
+            with gr.Row():
+                allow_cross_lineage_blend = gr.Checkbox(label=i18n("Allow cross-lineage blending"), value=False, info=i18n("Cross-lineage model blending is blocked by default to prevent distortion. Enable to force it."))
+            emb_pitch_range_blend.change(fn=lambda enabled: [gr.update(interactive=enabled)] * 3, inputs=emb_pitch_range_blend, outputs=[emb_pitch_edge_alpha, emb_pitch_core_min_hz, emb_pitch_core_max_hz])
     with step_card(3, "Merge & Verify", i18n, description="Check checkpoint compatibility, then merge and validate the pretrained generator."):
         with gr.Row():
             check_button = gr.Button(i18n("Check Compatibility"))
@@ -69,7 +86,7 @@ def infer_to_pretrain_tab():
             gr.Warning(i18n("Compatibility check failed."))
             return f"{i18n('Error')}: {type(exc).__name__}: {exc}", None
 
-    def merge(infer, base_g, base_d, name, directory, single, sid, copy_d, verify):
+    def merge(infer, base_g, base_d, name, directory, single, sid, copy_d, verify, a_enc_p, a_flow, a_dec, a_m_source, a_emb_pitch, range_blend, core_min, core_max, edge_alpha, allow_cross):
         try:
             infer, base_g, base_d = _paths(infer, base_g, base_d)
             clean_name = _clean_path(name)
@@ -83,7 +100,7 @@ def infer_to_pretrain_tab():
             out_g = out_dir / f"G_{clean_name}.pth"
             out_d = out_dir / f"D_{clean_name}.pth"
             selected_speaker = int(sid or 0) if single else None
-            ok, report, saved = merge_and_verify(infer, base_g, str(out_g), base_d or None, selected_speaker, bool(verify), bool(copy_d), str(out_d))
+            ok, report, saved = merge_and_verify(infer, base_g, str(out_g), base_d or None, selected_speaker, bool(verify), bool(copy_d), str(out_d), alpha_enc_p=float(a_enc_p), alpha_flow=float(a_flow), alpha_dec=float(a_dec), alpha_m_source=float(a_m_source), alpha_emb_pitch=float(a_emb_pitch), emb_pitch_range_blend=bool(range_blend), emb_pitch_core_min_hz=float(core_min), emb_pitch_core_max_hz=float(core_max), emb_pitch_edge_alpha=float(edge_alpha), allow_cross_lineage_blend=bool(allow_cross))
             if ok:
                 gr.Info(i18n("Pretrained generator merged successfully."))
             else:
@@ -94,6 +111,6 @@ def infer_to_pretrain_tab():
             return f"{i18n('Error')}: {type(exc).__name__}: {exc}", None
 
     check_button.click(fn=check, inputs=[infer_path, base_g_path, base_d_path], outputs=[output_info, output_file])
-    merge_button.click(fn=merge, inputs=[infer_path, base_g_path, base_d_path, output_name, output_dir, single_speaker_mode, speaker_id, copy_base_d, run_verify], outputs=[output_info, output_file])
+    merge_button.click(fn=merge, inputs=[infer_path, base_g_path, base_d_path, output_name, output_dir, single_speaker_mode, speaker_id, copy_base_d, run_verify, alpha_enc_p, alpha_flow, alpha_dec, alpha_m_source, alpha_emb_pitch, emb_pitch_range_blend, emb_pitch_core_min_hz, emb_pitch_core_max_hz, emb_pitch_edge_alpha, allow_cross_lineage_blend], outputs=[output_info, output_file])
     for dropbox, textbox in ((infer_dropbox, infer_path), (base_g_dropbox, base_g_path), (base_d_dropbox, base_d_path)):
         dropbox.upload(fn=_upload_to_path, inputs=dropbox, outputs=[textbox, dropbox])

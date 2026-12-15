@@ -47,6 +47,8 @@ from rvc.train.optim_utils import (
     build_optimizers,
     build_schedulers,
     compute_batch_lr_scale,
+    get_alignment_stage,
+    compute_adv_scale,
 )
 from rvc.train.utils import (
     AsyncTrainIO,
@@ -114,6 +116,10 @@ def _parse_extra_train_args(argv):
     parser.add_argument("--learning-rate", type=float, default=0.0)
     parser.add_argument("--freeze-g-epochs", type=int, default=0)
     parser.add_argument("--align-enc-q-epochs", type=int, default=0)
+    parser.add_argument("--align-flow-epochs", type=int, default=0)
+    parser.add_argument("--g-dec-lr-mult", type=float, default=1.0)
+    parser.add_argument("--g-emb-g-lr-mult", type=float, default=1.0)
+    parser.add_argument("--adv-rampup-epochs", type=int, default=0)
     parser.add_argument(
         "--optimizer",
         type=str,
@@ -127,6 +133,7 @@ def _parse_extra_train_args(argv):
     parser.add_argument("--mrd-warmup-epochs", type=int, default=16)
     parser.add_argument("--mrd-weight", type=float, default=0.25)
     parser.add_argument("--torch-compile", type=_strtobool, default=False)
+    parser.add_argument("--pitch-balance-strength", type=float, default=0.0)
     parser.add_argument(
         "--torch-compile-mode",
         type=str,
@@ -148,6 +155,10 @@ auto_scale_lr = extra_args.auto_scale_lr
 custom_learning_rate = float(extra_args.learning_rate)
 freeze_g_epochs = max(0, int(extra_args.freeze_g_epochs))
 align_enc_q_epochs = max(0, int(extra_args.align_enc_q_epochs))
+align_flow_epochs = max(0, int(extra_args.align_flow_epochs))
+g_dec_lr_mult = float(extra_args.g_dec_lr_mult)
+g_emb_g_lr_mult = float(extra_args.g_emb_g_lr_mult)
+adv_rampup_epochs = max(0, int(extra_args.adv_rampup_epochs))
 d_step_per_g_step = 1
 multiscale_mel_loss = extra_args.multiscale_mel_loss
 use_cosine_lr = extra_args.use_cosine_lr
@@ -516,6 +527,7 @@ def run(
         num_replicas=n_gpus,
         rank=rank,
         shuffle=True,
+        pitch_balance_strength=extra_args.pitch_balance_strength,
     )
 
     if device.type == "mps":
@@ -700,6 +712,8 @@ def run(
         d_lr_coeff=d_lr_coeff,
         train_dtype=train_dtype,
         use_fused=(device.type == "cuda" and not is_amd),
+        g_dec_lr_mult=g_dec_lr_mult,
+        g_emb_g_lr_mult=g_emb_g_lr_mult,
     )
     base_lrs_d = [group["lr"] for group in optim_d.param_groups]
 
@@ -964,7 +978,7 @@ def run(
         use_cosine_lr=use_cosine_lr,
         warmup_epochs=warmup_epochs,
         eta_min=cosine_eta_min,
-        base_lr_g=effective_lr_g,
+        base_lr_g=[group["lr"] for group in optim_g.param_groups],
         base_lr_d=base_lrs_d,
         optimizer_name=optimizer_name,
     )
@@ -1038,33 +1052,36 @@ def run(
 
     async_io = AsyncTrainIO() if rank == 0 else None
     try:
-        was_aligning_enc_q = False
+        previous_alignment_stage = get_alignment_stage(epoch_str - 1, align_enc_q_epochs, align_flow_epochs)
         for epoch in range(epoch_str, total_epoch + 1):
-            align_enc_q_this_epoch = align_enc_q_epochs > 0 and epoch <= align_enc_q_epochs
+            alignment_stage = get_alignment_stage(epoch, align_enc_q_epochs, align_flow_epochs)
+            align_enc_q_this_epoch = alignment_stage == "enc_q"
+            align_flow_this_epoch = alignment_stage == "flow"
+            aligning_this_epoch = align_enc_q_this_epoch or align_flow_this_epoch
             freeze_g_this_epoch = (
-                (not align_enc_q_this_epoch)
+                (not aligning_this_epoch)
                 and freeze_g_epochs > 0
                 and epoch <= freeze_g_epochs
             )
             raw_g = net_g.module if hasattr(net_g, "module") else net_g
-            if align_enc_q_this_epoch:
+            if aligning_this_epoch:
+                allowed_prefixes = ("enc_q.",) if align_enc_q_this_epoch else ("enc_q.", "flow.")
                 for name, p in raw_g.named_parameters():
-                    p.requires_grad_(name.startswith("enc_q."))
-                was_aligning_enc_q = True
-            elif was_aligning_enc_q:
+                    p.requires_grad_(name.startswith(allowed_prefixes))
+            elif previous_alignment_stage in ("enc_q", "flow"):
                 for p in raw_g.parameters():
                     p.requires_grad_(True)
                 optim_g.state.clear()
                 if ema_g is not None:
                     ema_g.reset_from_model(net_g)
-                was_aligning_enc_q = False
                 if rank == 0:
                     ema_note = " and reset EMA" if ema_g is not None else ""
-                    print(
-                        "enc_q posterior alignment warmup finished; "
-                        f"unfroze the full generator, reset optim_g state{ema_note}.",
-                        flush=True,
-                    )
+                    print("Alignment warmup finished; unfroze the full generator, reset optim_g state" + ema_note + ".", flush=True)
+            if previous_alignment_stage == "enc_q" and align_flow_this_epoch:
+                optim_g.state.clear()
+                if rank == 0:
+                    print("enc_q alignment finished; starting enc_q + flow alignment and reset optim_g state.", flush=True)
+            previous_alignment_stage = alignment_stage
             train_and_evaluate(
                 rank,
                 epoch,
@@ -1089,9 +1106,12 @@ def run(
                 freeze_g=freeze_g_this_epoch,
                 compile_mode=active_compile_mode,
                 align_enc_q=align_enc_q_this_epoch,
+                align_flow=align_flow_this_epoch,
+                adv_rampup_epochs=adv_rampup_epochs,
+                align_flow_epochs=align_flow_epochs,
             )
 
-            if not freeze_g_this_epoch and not align_enc_q_this_epoch:
+            if not freeze_g_this_epoch and not aligning_this_epoch:
                 scheduler_g.step()
             scheduler_d.step()
     finally:
@@ -1125,6 +1145,9 @@ def train_and_evaluate(
     freeze_g: bool = False,
     compile_mode: str = None,
     align_enc_q: bool = False,
+    align_flow: bool = False,
+    adv_rampup_epochs: int = 0,
+    align_flow_epochs: int = 0,
 ):
     """
     Trains and evaluates the model for one epoch.
@@ -1146,10 +1169,12 @@ def train_and_evaluate(
         print(
             f"Freeze G (D-only warmup): epoch={epoch}/{freeze_g_epochs} - training Discriminator only."
         )
-    if rank == 0 and align_enc_q:
-        print(
-            f"Align enc_q (posterior warmup): epoch={epoch}/{align_enc_q_epochs} - training enc_q (mel+kl) + Discriminator; enc_p/flow/dec/emb_g frozen."
-        )
+    adv_scale = compute_adv_scale(epoch, align_enc_q_epochs, align_flow_epochs, adv_rampup_epochs) if not (freeze_g or align_enc_q or align_flow) else 1.0
+    if rank == 0 and (align_enc_q or align_flow):
+        stage = "enc_q" if align_enc_q else "enc_q + flow"
+        print(f"Alignment warmup ({stage}): epoch={epoch}; generator uses mel+kl only.")
+    elif rank == 0 and adv_scale < 1.0:
+        print(f"Adversarial/FM ramp-up: epoch={epoch}, adv_scale={adv_scale:.3f}.")
 
     if epoch == 1:
         lowest_value = {"step": 0, "value": float("inf"), "epoch": 0}
@@ -1359,7 +1384,7 @@ def train_and_evaluate(
                                 phone, phone_lengths, pitch, pitchf, spec, spec_lengths, sid
                             )
                 elif (
-                    align_enc_q
+                    (align_enc_q or align_flow)
                     and uses_cudagraphs
                     and hasattr(torch, "compiler")
                     and hasattr(torch.compiler, "set_stance")
@@ -1420,7 +1445,7 @@ def train_and_evaluate(
                 net_d.requires_grad_(False)
 
             if not freeze_g:
-                if align_enc_q:
+                if align_enc_q or align_flow:
                     raw_g = net_g.module if hasattr(net_g, "module") else net_g
                     with torch.amp.autocast(device_type=amp_device_type, enabled=False):
                         if multiscale_mel_loss:
@@ -1447,7 +1472,7 @@ def train_and_evaluate(
                         loss_fm = torch.zeros((), device=device)
                         loss_gen = torch.zeros((), device=device)
                         loss_gen_all = loss_mel + loss_kl
-                    grad_params_g = raw_g.enc_q.parameters()
+                    grad_params_g = [p for name, p in raw_g.named_parameters() if name.startswith(("enc_q.", "flow."))] if align_flow else raw_g.enc_q.parameters()
                 else:
                     with torch.amp.autocast(
                         device_type="cuda", enabled=use_amp, dtype=train_dtype
@@ -1489,7 +1514,8 @@ def train_and_evaluate(
                         loss_kl = kl_loss(z_p, logs_q, m_p, logs_p, z_mask) * config.train.c_kl
                         loss_fm = feature_loss(fmap_r, fmap_g, weights=g_fm_weights)
                         loss_gen, _ = generator_loss(y_d_hat_g, weights=g_adv_weights)
-                        loss_gen_all = loss_gen + loss_fm + loss_mel + loss_kl
+                        adv_scale = compute_adv_scale(epoch, align_enc_q_epochs, align_flow_epochs, adv_rampup_epochs)
+                        loss_gen_all = adv_scale * (loss_gen + loss_fm) + loss_mel + loss_kl
                     grad_params_g = net_g.parameters()
 
                 optim_g.zero_grad(set_to_none=True)
@@ -1533,7 +1559,7 @@ def train_and_evaluate(
                         grad_norm_g = commons.grad_norm_tensor(grad_params_g)
                     optim_g.step()
 
-                if ema_g is not None and g_step_applied and not align_enc_q:
+                if ema_g is not None and g_step_applied and not (align_enc_q or align_flow):
                     ema_g.update(net_g, step=global_step + 1)
 
                 net_d.requires_grad_(True)
@@ -1667,6 +1693,7 @@ def train_and_evaluate(
             "loss/d/adv": float(loss_disc.detach().item()),
             "learning_rate": float(lr),
             "learning_rate_d": float(lr_d),
+            "loss/g/adv_scale": float(adv_scale),
             "grad/norm_d": float(grad_norm_d.detach().item()),
         }
         if not freeze_g:
@@ -1769,8 +1796,9 @@ def train_and_evaluate(
                 f" | [D-only warmup {epoch}/{freeze_g_epochs}]"
                 f" | d_loss={round(loss_disc.detach().item(), 3)}"
             )
-        if align_enc_q:
-            record += f" | [enc_q align {epoch}/{align_enc_q_epochs}]"
+        if align_enc_q or align_flow:
+            stage_name = "enc_q" if align_enc_q else "enc_q+flow"
+            record += f" | [{stage_name} align epoch={epoch}]"
             record += (
                 f" | mel_loss={round(loss_mel.detach().item(), 3)}"
                 f" | kl_loss={round(loss_kl.detach().item(), 3)}"

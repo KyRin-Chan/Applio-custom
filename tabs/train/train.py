@@ -1351,6 +1351,16 @@ def train_tab():
                             minimum=0,
                             interactive=True,
                         )
+                        align_flow_epochs = gr.Number(label=i18n("Align Flow Epochs"), info=i18n("After align_enc_q_epochs, train enc_q + flow using mel + KL only. If align_enc_q_epochs=0, this starts at epoch 1. For merged pretrains, 4–6 is recommended; 0 disables this phase."), value=0, precision=0, minimum=0, interactive=True)
+                        g_dec_lr_mult = gr.Number(label=i18n("Decoder LR Multiplier"), info=i18n("Scales decoder LR on top of Generator LR (base_lr * g_lr_coeff * mult). For merged pretrains, 0.3–0.5 is recommended; 1.0 keeps it unchanged and 0 freezes the decoder."), value=1.0, minimum=0.0, interactive=True)
+                        g_emb_g_lr_mult = gr.Number(label=i18n("emb_g LR Multiplier"), info=i18n("Scales the emb_g speaker-embedding learning rate. For merged pretrains, 0.5 is recommended; 1.0 keeps it unchanged and 0 freezes emb_g."), value=1.0, minimum=0.0, interactive=True)
+                        adv_rampup_epochs = gr.Number(label=i18n("Adversarial Ramp-up Epochs"), info=i18n("During full fine-tuning, linearly ramp up adversarial and feature-matching losses. 4–6 epochs is recommended; 0 disables the ramp-up."), value=0, precision=0, minimum=0, interactive=True)
+                        pitch_balance_strength = gr.Slider(
+                            0.0, 1.0, value=0.0, step=0.05,
+                            label=i18n("F0 Bucket Balance Strength"),
+                            info=i18n("Increase sampling probability for underrepresented voiced pitch ranges. 0.3–0.5 is recommended; 0 disables balancing."),
+                            interactive=True,
+                        )
                         cosine_eta_min = gr.Number(
                             label=i18n("Cosine Min LR (eta_min)"),
                             info=i18n(
@@ -1478,6 +1488,11 @@ def train_tab():
                     False,
                     0,
                     10,
+                    5,
+                    0.4,
+                    0.5,
+                    5,
+                    0.35,
                 )
 
             def reset_optimization_defaults():
@@ -1498,6 +1513,11 @@ def train_tab():
                     False,
                     0,
                     0,
+                    0,
+                    1.0,
+                    1.0,
+                    0,
+                    0.0,
                 )
 
             optimization_preset_outputs = [
@@ -1516,6 +1536,11 @@ def train_tab():
                 use_mrd_hybrid,
                 freeze_g_epochs,
                 align_enc_q_epochs,
+                align_flow_epochs,
+                g_dec_lr_mult,
+                g_emb_g_lr_mult,
+                adv_rampup_epochs,
+                pitch_balance_strength,
             ]
             apply_merged_pretrain_preset_btn.click(
                 fn=apply_merged_pretrain_preset,
@@ -1538,12 +1563,16 @@ def train_tab():
 
             def train(*params):
                 gr.Info(i18n("Training started..."))
-                align_enc_q = params[-1]
-                compile_mode = params[-2]
+                pitch_balance, compile_mode, align_enc_q, align_flow, dec_mult, emb_g_mult, adv_ramp = params[-7:]
                 return run_train_script(
-                    *params[:-2],
+                    *params[:-7],
                     torch_compile_mode=compile_mode,
                     align_enc_q_epochs=align_enc_q,
+                    align_flow_epochs=align_flow,
+                    g_dec_lr_mult=dec_mult,
+                    g_emb_g_lr_mult=emb_g_mult,
+                    adv_rampup_epochs=adv_ramp,
+                    pitch_balance_strength=pitch_balance,
                 )
 
             # This runs only when the queued training request actually starts.
@@ -1833,8 +1862,13 @@ def train_tab():
                     auto_scale_lr,
                     learning_rate,
                     freeze_g_epochs,
+                    pitch_balance_strength,
                     torch_compile_mode,
                     align_enc_q_epochs,
+                    align_flow_epochs,
+                    g_dec_lr_mult,
+                    g_emb_g_lr_mult,
+                    adv_rampup_epochs,
                 ],
                 outputs=[train_output_info, train_button, stop_train_button],
                 **queue_options,

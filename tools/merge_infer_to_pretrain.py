@@ -8,6 +8,7 @@ import json
 import shutil
 import sys
 import traceback
+import math
 from pathlib import Path
 from typing import Any
 
@@ -72,7 +73,93 @@ def _check(infer_checkpoint: dict, base_g_checkpoint: dict) -> tuple[dict, dict]
     return infer_weights, base_weights
 
 
-def inspect_compatibility(infer_path: str, base_g_path: str, base_d_path: str | None = None) -> tuple[bool, str]:
+_METADATA = ("sr", "f0", "version", "vocoder")
+
+
+def _metadata_value(checkpoint: dict, key: str):
+    if key == "sr":
+        config = checkpoint.get("config")
+        return config[-1] if isinstance(config, (list, tuple)) and config else checkpoint.get("sr")
+    return checkpoint.get(key)
+
+
+def _validate_metadata(infer_checkpoint: dict, base_checkpoint: dict, strict: bool = True) -> list[str]:
+    lines = [f"Strict metadata: {'enabled' if strict else 'disabled'}"]
+    errors = []
+    for key in _METADATA:
+        iv, bv = _metadata_value(infer_checkpoint, key), _metadata_value(base_checkpoint, key)
+        lines.append(f"Metadata {key}: infer={iv!r}, base={bv!r}")
+        if iv is None:
+            continue
+        if key == "sr":
+            try:
+                valid = int(iv) > 0
+            except (TypeError, ValueError):
+                valid = False
+        elif key == "f0":
+            valid = isinstance(iv, (bool, int, float)) and iv in (0, 1, False, True)
+        elif key == "version":
+            valid = isinstance(iv, str) and bool(iv.strip())
+        else:
+            valid = isinstance(iv, str) and bool(iv.strip())
+        if not valid:
+            errors.append(f"Infer metadata {key}={iv!r} is invalid")
+        if strict and iv is not None and bv is not None and str(iv).lower() != str(bv).lower():
+            errors.append(f"Metadata conflict for {key}: infer={iv!r}, base={bv!r}")
+    if errors:
+        raise ValueError("; ".join(errors))
+    return lines
+
+
+def _weight_group(key: str) -> str:
+    if key == "enc_p.emb_pitch.weight": return "emb_pitch"
+    if key.startswith("enc_p."): return "enc_p"
+    if key.startswith("flow."): return "flow"
+    if key.startswith("dec.m_source."): return "dec_m_source"
+    if key.startswith("dec."): return "dec"
+    if key.startswith("emb_g."): return "emb_g"
+    return "other"
+
+
+def _assess_lineage(infer_weights: dict, base_weights: dict) -> dict[str, Any]:
+    groups = {name: [] for name in ("enc_p", "flow", "dec")}
+    for key in set(infer_weights).intersection(base_weights):
+        group = _weight_group(key)
+        a, b = infer_weights[key], base_weights[key]
+        if group not in groups or not isinstance(a, torch.Tensor) or not isinstance(b, torch.Tensor):
+            continue
+        if not (a.is_floating_point() and b.is_floating_point()):
+            continue
+        groups[group].append((a.detach().float().reshape(-1), b.detach().float().reshape(-1)))
+    metrics = {}
+    cosines, distances = [], []
+    for name, pairs in groups.items():
+        if not pairs:
+            metrics[name] = {"cosine": None, "relative_l2": None, "tensors": 0}
+            continue
+        a = torch.cat([p[0] for p in pairs]); b = torch.cat([p[1] for p in pairs])
+        if torch.linalg.vector_norm(a).item() == 0 and torch.linalg.vector_norm(b).item() == 0:
+            cosine = 1.0
+        else:
+            cosine = float(torch.nn.functional.cosine_similarity(a, b, dim=0, eps=1e-8).item())
+        rel = float((torch.linalg.vector_norm(a - b) / (torch.linalg.vector_norm(b) + 1e-8)).item())
+        metrics[name] = {"cosine": cosine, "relative_l2": rel, "tensors": len(pairs)}
+        cosines.append(cosine); distances.append(rel)
+    mean_cos = sum(cosines) / len(cosines) if cosines else float("nan")
+    mean_rel = sum(distances) / len(distances) if distances else float("inf")
+    lineage = "SAME_LINEAGE" if cosines and mean_cos >= .75 and mean_rel <= .85 else "CROSS_LINEAGE"
+    return {"lineage": lineage, "modules": metrics, "mean_cosine": mean_cos, "mean_relative_l2": mean_rel}
+
+
+def _lineage_report(assessment: dict, lines: list[str]) -> None:
+    lines.append(f"Lineage: {assessment['lineage']} (core mean cosine={assessment['mean_cosine']:.6g}, relative L2={assessment['mean_relative_l2']:.6g})")
+    for name, metric in assessment["modules"].items():
+        cosine = "n/a" if metric["cosine"] is None else f"{metric['cosine']:.6g}"
+        relative = "n/a" if metric["relative_l2"] is None else f"{metric['relative_l2']:.6g}"
+        lines.append(f"Lineage {name}: cosine={cosine}, relative_l2={relative}, tensors={metric['tensors']}")
+
+
+def inspect_compatibility(infer_path: str, base_g_path: str, base_d_path: str | None = None, strict_metadata: bool = True) -> tuple[bool, str]:
     lines: list[str] = []
     try:
         infer_file, base_file = Path(infer_path), Path(base_g_path)
@@ -83,6 +170,8 @@ def inspect_compatibility(infer_path: str, base_g_path: str, base_d_path: str | 
         ic = _load_checkpoint(infer_file)
         gc = _load_checkpoint(base_file)
         iw, gw = _check(ic, gc)
+        lines.extend(_validate_metadata(ic, gc, strict_metadata))
+        _lineage_report(_assess_lineage(iw, gw), lines)
         lines.extend(["Compatibility: PASS", f"only_in_infer: []", f"only_in_base_g (enc_q.*): {sorted(set(gw) - set(iw))}"])
         for key in ("sr", "f0", "version", "vocoder"):
             value = ic.get(key, ic.get("config", [None])[-1] if key == "sr" and isinstance(ic.get("config"), (list, tuple)) and ic.get("config") else "n/a")
@@ -118,6 +207,68 @@ def _resolve_sample_rate(checkpoint: dict[str, Any]) -> int:
     if rate <= 0:
         raise ValueError(f"Sample rate must be positive, got {rate}")
     return rate
+
+
+def _pitch_core_bins(core_min_hz: float, core_max_hz: float) -> tuple[int, int]:
+    if core_min_hz <= 0 or core_max_hz < core_min_hz:
+        raise ValueError("Pitch core range must satisfy 0 < min_hz <= max_hz")
+    mel_min = 1127.0 * math.log1p(50.0 / 700.0)
+    mel_max = 1127.0 * math.log1p(1100.0 / 700.0)
+    core_low = max(1, min(255, int(round(1 + (1127.0 * math.log1p(core_min_hz / 700.0) - mel_min) / (mel_max - mel_min) * 254))))
+    core_high = max(core_low, min(255, int(round(1 + (1127.0 * math.log1p(core_max_hz / 700.0) - mel_min) / (mel_max - mel_min) * 254))))
+    return core_low, core_high
+
+
+def _pitch_blend_weights(alpha: float, core_min_hz: float, core_max_hz: float, edge_alpha: float, transition_bins: int) -> torch.Tensor:
+    if not (0.0 <= alpha <= 1.0 and 0.0 <= edge_alpha <= 1.0):
+        raise ValueError("Pitch blend alpha values must be between 0 and 1")
+    if transition_bins < 0:
+        raise ValueError("emb_pitch_transition_bins must be nonnegative")
+    core_low, core_high = _pitch_core_bins(core_min_hz, core_max_hz)
+    rows = torch.arange(1, 256)
+    if transition_bins == 0:
+        weights = torch.where((rows >= core_low) & (rows <= core_high), alpha, edge_alpha)
+    else:
+        dist = torch.maximum((core_low - rows).clamp_min(0), (rows - core_high).clamp_min(0)).float()
+        t = (dist / transition_bins).clamp(0, 1)
+        smooth = edge_alpha + (alpha - edge_alpha) * (0.5 + 0.5 * torch.cos(math.pi * t))
+        weights = torch.where(dist == 0, torch.full_like(smooth, alpha), smooth)
+    result = torch.empty(256, dtype=torch.float32)
+    result[0] = alpha
+    result[1:] = weights
+    return result
+
+
+def _blend_weights(infer_weights: dict, base_weights: dict, *, alpha_enc_p: float, alpha_flow: float, alpha_dec: float, alpha_m_source: float, alpha_emb_pitch: float, emb_pitch_range_blend: bool, emb_pitch_core_min_hz: float, emb_pitch_core_max_hz: float, emb_pitch_edge_alpha: float, emb_pitch_transition_bins: int, lines: list[str]) -> dict:
+    alphas = {"enc_p": alpha_enc_p, "flow": alpha_flow, "dec": alpha_dec, "dec_m_source": alpha_m_source, "emb_pitch": alpha_emb_pitch}
+    if any(not 0 <= value <= 1 for value in alphas.values()):
+        raise ValueError("All module alpha values must be between 0 and 1")
+    pitch_weights = _pitch_blend_weights(alpha_emb_pitch, emb_pitch_core_min_hz, emb_pitch_core_max_hz, emb_pitch_edge_alpha, emb_pitch_transition_bins) if emb_pitch_range_blend else None
+    merged = {}
+    for key, base in base_weights.items():
+        if key not in infer_weights:
+            merged[key] = base.float().contiguous()
+            continue
+        infer = infer_weights[key]
+        if not (base.is_floating_point() and infer.is_floating_point()):
+            merged[key] = infer.contiguous()
+            continue
+        group = _weight_group(key)
+        alpha = alphas.get(group, 1.0)
+        if key == "enc_p.emb_pitch.weight" and pitch_weights is not None:
+            if base.ndim != 2 or base.shape[0] != 256:
+                raise ValueError(f"emb_pitch range blending requires shape [256, C], got {tuple(base.shape)}")
+            weights = pitch_weights.to(device=base.device).unsqueeze(1)
+            result = weights * infer.float() + (1.0 - weights) * base.float()
+        else:
+            result = alpha * infer.float() + (1.0 - alpha) * base.float()
+        merged[key] = result.contiguous()
+    if emb_pitch_range_blend:
+        core_low, core_high = _pitch_core_bins(emb_pitch_core_min_hz, emb_pitch_core_max_hz)
+        lines.append(f"emb_pitch range blend: core bins=[{core_low}, {core_high}], row-0 protected=True (alpha_emb_pitch={alpha_emb_pitch})")
+    else:
+        lines.append("emb_pitch range blend: disabled; row-0 protected=True (uses alpha_emb_pitch)")
+    return merged
 
 
 def _verify(infer_checkpoint: dict, output_path: Path, base_d_path: str | None, lines: list[str]) -> bool:
@@ -173,6 +324,41 @@ def _verify(infer_checkpoint: dict, output_path: Path, base_d_path: str | None, 
         if net_d is not None: net_d.zero_grad(set_to_none=True)
         yhat, _, _, _, latent = net_g(phone, lengths, pitch=pitch, pitchf=pitchf, y=spec, y_lengths=lengths, ds=sid)
         if not isinstance(yhat, torch.Tensor) or not torch.isfinite(yhat).all(): raise RuntimeError("Synthesizer output y_hat is not finite")
+        sweep_bands = {
+            "unvoiced": (0.0, 0.0),
+            "low": (80.0, 130.0),
+            "mid": (150.0, 300.0),
+            "high": (350.0, 700.0),
+        }
+        mel_min = 1127.0 * math.log1p(50.0 / 700.0)
+        mel_max = 1127.0 * math.log1p(1100.0 / 700.0)
+        old_randomized = getattr(net_g, "randomized", None)
+        if old_randomized is not None:
+            net_g.randomized = False
+        with torch.no_grad():
+            sweep_phone = torch.linspace(-1.0, 1.0, seq_len * 768).reshape(1, seq_len, 768)
+            sweep_spec = torch.linspace(0.0, 1.0, channels * seq_len).reshape(1, channels, seq_len)
+            try:
+                for band, (lo, hi) in sweep_bands.items():
+                    if band == "unvoiced":
+                        band_pitch = torch.zeros((1, seq_len), dtype=torch.long)
+                        band_pitchf = torch.zeros((1, seq_len), dtype=torch.float32)
+                    else:
+                        hz = torch.linspace(lo, hi, seq_len).unsqueeze(0)
+                        mel = 1127.0 * torch.log1p(hz / 700.0)
+                        band_pitch = (1 + torch.round((mel - mel_min) / (mel_max - mel_min) * 254)).clamp(1, 255).long()
+                        band_pitchf = hz
+                    sweep_y, *_ = net_g(sweep_phone, lengths, pitch=band_pitch, pitchf=band_pitchf, y=sweep_spec, y_lengths=lengths, ds=sid)
+                    if not isinstance(sweep_y, torch.Tensor) or not torch.isfinite(sweep_y).all():
+                        raise RuntimeError(f"V4 {band} sweep y_hat is not finite")
+                    peak = float(sweep_y.detach().float().abs().max().item())
+                    rms = float(sweep_y.detach().float().square().mean().sqrt().item())
+                    if peak > 10.0:
+                        raise RuntimeError(f"V4 {band} sweep is degenerate: peak={peak:.6g} > 10.0")
+                    lines.append(f"V4 sweep {band}: rms={rms:.8g}, peak={peak:.8g}")
+            finally:
+                if old_randomized is not None:
+                    net_g.randomized = old_randomized
         if net_d is None: return
         real_out, fake_out, _, _ = net_d(torch.rand_like(yhat), yhat)
         z_p = latent[1]
@@ -191,16 +377,21 @@ def _verify(infer_checkpoint: dict, output_path: Path, base_d_path: str | None, 
     return all(status == "PASS" for _, status in results)
 
 
-def merge_and_verify(infer_path: str, base_g_path: str, out_path: str, base_d_path: str | None = None, speaker_id: int | None = None, verify: bool = True, copy_base_d: bool = False, out_d_path: str | None = None) -> tuple[bool, str, str | None]:
+def merge_and_verify(infer_path: str, base_g_path: str, out_path: str, base_d_path: str | None = None, speaker_id: int | None = None, verify: bool = True, copy_base_d: bool = False, out_d_path: str | None = None, alpha_enc_p: float = 1.0, alpha_flow: float = 1.0, alpha_dec: float = 1.0, alpha_m_source: float = 1.0, alpha_emb_pitch: float = 1.0, emb_pitch_range_blend: bool = False, emb_pitch_core_min_hz: float = 110.0, emb_pitch_core_max_hz: float = 440.0, emb_pitch_edge_alpha: float = 0.0, emb_pitch_transition_bins: int = 12, allow_cross_lineage_blend: bool = False, strict_metadata: bool = True) -> tuple[bool, str, str | None]:
     lines: list[str] = []
     saved_path = None
     try:
-        ok, report = inspect_compatibility(infer_path, base_g_path, base_d_path)
+        ok, report = inspect_compatibility(infer_path, base_g_path, base_d_path, strict_metadata=strict_metadata)
         lines.append(report)
         if not ok: return False, "\n".join(lines), None
         ic = _load_checkpoint(Path(infer_path)); gc = _load_checkpoint(Path(base_g_path))
         iw, gw = _check(ic, gc)
-        merged = {key: (iw[key] if key in iw else value).float().contiguous() for key, value in gw.items()}
+        assessment = _assess_lineage(iw, gw)
+        alphas = (alpha_enc_p, alpha_flow, alpha_dec, alpha_m_source, alpha_emb_pitch)
+        if (any(alpha < 1.0 for alpha in alphas) or emb_pitch_range_blend) and assessment["lineage"] == "CROSS_LINEAGE" and not allow_cross_lineage_blend:
+            raise ValueError("CROSS_LINEAGE blend refused: linear interpolation between unrelated checkpoints can damage model quality. Use hard overwrite (all alpha=1.0 and range blend off), or explicitly enable allow_cross_lineage_blend.")
+        lines.append("Blend alphas: " + ", ".join(f"{name}={value:g}" for name, value in (("enc_p", alpha_enc_p), ("flow", alpha_flow), ("dec", alpha_dec), ("m_source", alpha_m_source), ("emb_pitch", alpha_emb_pitch))))
+        merged = _blend_weights(iw, gw, alpha_enc_p=alpha_enc_p, alpha_flow=alpha_flow, alpha_dec=alpha_dec, alpha_m_source=alpha_m_source, alpha_emb_pitch=alpha_emb_pitch, emb_pitch_range_blend=emb_pitch_range_blend, emb_pitch_core_min_hz=emb_pitch_core_min_hz, emb_pitch_core_max_hz=emb_pitch_core_max_hz, emb_pitch_edge_alpha=emb_pitch_edge_alpha, emb_pitch_transition_bins=emb_pitch_transition_bins, lines=lines)
         if speaker_id is not None:
             emb = merged.get("emb_g.weight")
             if emb is None: raise ValueError("emb_g.weight is missing; cannot select speaker")
@@ -225,8 +416,17 @@ def main() -> int:
     parser.add_argument("--out", required=True, type=Path, help="Merged G checkpoint output")
     parser.add_argument("--speaker-id", type=int, default=None)
     parser.add_argument("--verify", action="store_true", help="Load and run model verification")
+    for name in ("enc-p", "flow", "dec", "m-source", "emb-pitch"):
+        parser.add_argument(f"--alpha-{name}", type=float, default=1.0)
+    parser.add_argument("--emb-pitch-range-blend", action="store_true")
+    parser.add_argument("--emb-pitch-core-min-hz", type=float, default=110.0)
+    parser.add_argument("--emb-pitch-core-max-hz", type=float, default=440.0)
+    parser.add_argument("--emb-pitch-edge-alpha", type=float, default=0.0)
+    parser.add_argument("--emb-pitch-transition-bins", type=int, default=12)
+    parser.add_argument("--allow-cross-lineage-blend", action="store_true")
+    parser.add_argument("--no-strict-metadata", dest="strict_metadata", action="store_false", default=True)
     args = parser.parse_args()
-    ok, report, _ = merge_and_verify(str(args.infer), str(args.base_g), str(args.out), str(args.base_d) if args.base_d else None, args.speaker_id, args.verify)
+    ok, report, _ = merge_and_verify(str(args.infer), str(args.base_g), str(args.out), str(args.base_d) if args.base_d else None, args.speaker_id, args.verify, alpha_enc_p=args.alpha_enc_p, alpha_flow=args.alpha_flow, alpha_dec=args.alpha_dec, alpha_m_source=args.alpha_m_source, alpha_emb_pitch=args.alpha_emb_pitch, emb_pitch_range_blend=args.emb_pitch_range_blend, emb_pitch_core_min_hz=args.emb_pitch_core_min_hz, emb_pitch_core_max_hz=args.emb_pitch_core_max_hz, emb_pitch_edge_alpha=args.emb_pitch_edge_alpha, emb_pitch_transition_bins=args.emb_pitch_transition_bins, allow_cross_lineage_blend=args.allow_cross_lineage_blend, strict_metadata=args.strict_metadata)
     print(report)
     return 0 if ok else 1
 

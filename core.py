@@ -533,6 +533,11 @@ def run_train_script(
     mrd_weight: float = 0.25,
     torch_compile_mode: str = "default",
     align_enc_q_epochs: int = 0,
+    align_flow_epochs: int = 0,
+    g_dec_lr_mult: float = 1.0,
+    g_emb_g_lr_mult: float = 1.0,
+    adv_rampup_epochs: int = 0,
+    pitch_balance_strength: float = 0.0,
 ):
     if pretrained:
         if not custom_pretrained:
@@ -616,6 +621,11 @@ def run_train_script(
                 max(0, int(freeze_g_epochs)),
                 "--align-enc-q-epochs",
                 max(0, int(align_enc_q_epochs)),
+                "--align-flow-epochs", max(0, int(align_flow_epochs)),
+                "--g-dec-lr-mult", float(g_dec_lr_mult),
+                "--g-emb-g-lr-mult", float(g_emb_g_lr_mult),
+                "--adv-rampup-epochs", max(0, int(adv_rampup_epochs)),
+                "--pitch-balance-strength", float(pitch_balance_strength),
             ],
         ),
     ]
@@ -1349,6 +1359,11 @@ def extract(**kwargs):
     default=0,
     help="Train only enc_q (mel+kl) + D for the first N epochs to align posterior latent space.",
 )
+@click.option("--align-flow-epochs", type=int, default=0, help="Train enc_q + flow with mel+kl after enc_q alignment.")
+@click.option("--g-dec-lr-mult", type=float, default=1.0, help="Generator decoder learning-rate multiplier.")
+@click.option("--g-emb-g-lr-mult", type=float, default=1.0, help="Generator emb_g learning-rate multiplier.")
+@click.option("--adv-rampup-epochs", type=int, default=0, help="Ramp adversarial and feature matching losses over N full fine-tuning epochs.")
+@click.option("--pitch-balance-strength", type=float, default=0.0, help="Balance training samples across voiced F0 buckets (0 disables).")
 def train(**kwargs):
     """Train an RVC model."""
     result = run_train_script(
@@ -1389,6 +1404,11 @@ def train(**kwargs):
         mrd_weight=kwargs["mrd_weight"],
         torch_compile_mode=kwargs["torch_compile_mode"],
         align_enc_q_epochs=kwargs["align_enc_q_epochs"],
+        align_flow_epochs=kwargs["align_flow_epochs"],
+        g_dec_lr_mult=kwargs["g_dec_lr_mult"],
+        g_emb_g_lr_mult=kwargs["g_emb_g_lr_mult"],
+        adv_rampup_epochs=kwargs["adv_rampup_epochs"],
+        pitch_balance_strength=kwargs["pitch_balance_strength"],
     )
     click.echo(result)
 

@@ -316,15 +316,60 @@ class DistributedBucketSampler(torch.utils.data.distributed.DistributedSampler):
         num_replicas=None,
         rank=None,
         shuffle=True,
+        pitch_balance_strength: float = 0.0,
+        pitch_bucket_count: int = 8,
+        max_pitch_weight: float = 4.0,
     ):
         super().__init__(dataset, num_replicas=num_replicas, rank=rank, shuffle=shuffle)
         self.lengths = dataset.lengths
         self.batch_size = batch_size
         self.boundaries = boundaries
+        self.pitch_balance_strength = float(pitch_balance_strength)
+        self.pitch_bucket_count = max(1, int(pitch_bucket_count))
+        self.max_pitch_weight = float(max_pitch_weight)
+        self.pitch_weights = None
+        if self.pitch_balance_strength > 0.0:
+            self.pitch_weights = self._compute_pitch_weights(dataset)
 
         self.buckets, self.num_samples_per_bucket = self._create_buckets()
         self.total_size = sum(self.num_samples_per_bucket)
         self.num_samples = self.total_size // self.num_replicas
+
+    def _compute_pitch_weights(self, dataset):
+        """Build per-item weights from the median voiced F0 in each pitch file."""
+        rows = getattr(dataset, "audiopaths_and_text", ())
+        medians = np.full(len(self.lengths), np.nan, dtype=np.float64)
+        for index, row in enumerate(rows[: len(medians)]):
+            try:
+                pitchf_path = row[3]
+                if not pitchf_path or not os.path.isfile(pitchf_path):
+                    continue
+                pitchf = np.asarray(np.load(pitchf_path, mmap_mode="r")).reshape(-1)
+                voiced = pitchf[np.isfinite(pitchf) & (pitchf > 0)]
+                if voiced.size:
+                    medians[index] = float(np.median(voiced))
+            except (OSError, ValueError, TypeError, IndexError):
+                continue
+
+        valid = np.isfinite(medians)
+        weights = np.ones(len(medians), dtype=np.float64)
+        if not valid.any():
+            return torch.as_tensor(weights, dtype=torch.double)
+
+        valid_values = medians[valid]
+        bucket_count = min(self.pitch_bucket_count, int(valid.sum()))
+        # Quantile edges avoid empty buckets where possible; duplicate edges
+        # from repeated F0 values are collapsed by unique/digitize.
+        edges = np.unique(
+            np.quantile(valid_values, np.linspace(0.0, 1.0, bucket_count + 1)[1:-1])
+        )
+        assignments = np.searchsorted(edges, valid_values, side="left")
+        counts = np.bincount(assignments, minlength=len(edges) + 1)
+        inverse_frequency = np.power(counts[assignments].astype(np.float64), -self.pitch_balance_strength)
+        weights[valid] = inverse_frequency
+        weights /= weights.mean()
+        weights = np.clip(weights, 0.25, self.max_pitch_weight)
+        return torch.as_tensor(weights, dtype=torch.double)
 
     def _create_buckets(self):
         """
@@ -374,12 +419,24 @@ class DistributedBucketSampler(torch.utils.data.distributed.DistributedSampler):
             ids_bucket = indices[i]
             num_samples_bucket = self.num_samples_per_bucket[i]
 
-            rem = num_samples_bucket - len_bucket
-            ids_bucket = (
-                ids_bucket
-                + ids_bucket * (rem // len_bucket)
-                + ids_bucket[: (rem % len_bucket)]
-            )
+            if self.pitch_weights is not None:
+                bucket_weights = self.pitch_weights[
+                    torch.as_tensor(bucket, dtype=torch.long)
+                ]
+                sampled = torch.multinomial(
+                    bucket_weights,
+                    num_samples_bucket,
+                    replacement=True,
+                    generator=g,
+                ).tolist()
+                ids_bucket = [bucket_idx for bucket_idx in sampled]
+            else:
+                rem = num_samples_bucket - len_bucket
+                ids_bucket = (
+                    ids_bucket
+                    + ids_bucket * (rem // len_bucket)
+                    + ids_bucket[: (rem % len_bucket)]
+                )
 
             ids_bucket = ids_bucket[self.rank :: self.num_replicas]
 

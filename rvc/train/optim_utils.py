@@ -41,6 +41,8 @@ def build_optimizers(
     d_lr_coeff=1.0,
     train_dtype=torch.float32,
     use_fused=False,
+    g_dec_lr_mult: float = 1.0,
+    g_emb_g_lr_mult: float = 1.0,
 ):
     """Build generator and discriminator optimizers with optional TTUR scaling."""
     name = (optimizer_name or "AdamW").strip()
@@ -68,10 +70,27 @@ def build_optimizers(
         )
 
     betas_tuple = tuple(betas)
+    g_base_lr = learning_rate * g_lr_coeff
+    if float(g_dec_lr_mult) == 1.0 and float(g_emb_g_lr_mult) == 1.0:
+        g_params = list(net_g.parameters())
+        g_lr = g_base_lr
+    else:
+        raw_g = _unwrap_model(net_g)
+        groups = {"dec": [], "emb_g": [], "core": []}
+        for param_name, param in raw_g.named_parameters():
+            bucket = ("dec" if param_name.startswith("dec.") else
+                      "emb_g" if param_name.startswith("emb_g.") else "core")
+            groups[bucket].append(param)
+        multipliers = {"dec": float(g_dec_lr_mult), "emb_g": float(g_emb_g_lr_mult), "core": 1.0}
+        g_params = [
+            {"params": params, "lr": g_base_lr * multipliers[bucket]}
+            for bucket, params in groups.items() if params
+        ]
+        g_lr = g_base_lr
     optim_g = _instantiate_optimizer(
         optim_cls,
-        list(net_g.parameters()),
-        lr=learning_rate * g_lr_coeff,
+        g_params,
+        lr=g_lr,
         betas=betas_tuple,
         eps=eps,
         use_fused=use_fused,
@@ -213,13 +232,17 @@ def build_schedulers(
 ):
     """Create LR schedulers for Generator and Discriminator."""
     eta_min_g = float(eta_min)
-    if base_lr_g is not None and base_lr_d is not None and float(base_lr_g) > 0:
+    ref_base_lr_g = (
+        float(min(base_lr_g)) if isinstance(base_lr_g, (list, tuple))
+        else float(base_lr_g) if base_lr_g is not None else None
+    )
+    if ref_base_lr_g is not None and base_lr_d is not None and ref_base_lr_g > 0:
         ref_base_lr_d = (
             float(min(base_lr_d))
             if isinstance(base_lr_d, (list, tuple))
             else float(base_lr_d)
         )
-        eta_min_d = eta_min_g * (ref_base_lr_d / float(base_lr_g))
+        eta_min_d = eta_min_g * (ref_base_lr_d / ref_base_lr_g)
     else:
         eta_min_d = eta_min_g
 
@@ -381,3 +404,24 @@ class ModelEMA:
                 for k, v in raw_model.named_buffers():
                     if k in backup:
                         v.copy_(backup[k].to(device=v.device, dtype=v.dtype))
+
+
+def get_alignment_stage(epoch, align_enc_q_epochs=0, align_flow_epochs=0):
+    """Return the active alignment stage for an epoch: enc_q, flow, or full."""
+    epoch = int(epoch)
+    enc_epochs = max(0, int(align_enc_q_epochs))
+    flow_epochs = max(0, int(align_flow_epochs))
+    if enc_epochs > 0 and epoch <= enc_epochs:
+        return "enc_q"
+    if flow_epochs > 0 and enc_epochs < epoch <= enc_epochs + flow_epochs:
+        return "flow"
+    return "full"
+
+
+def compute_adv_scale(epoch, align_enc_q_epochs=0, align_flow_epochs=0, adv_rampup_epochs=0):
+    """Return adversarial/FM ramp scale for a full fine-tuning epoch."""
+    ramp_epochs = max(0, int(adv_rampup_epochs))
+    if ramp_epochs == 0:
+        return 1.0
+    gan_epoch_idx = max(1, int(epoch) - (max(0, int(align_enc_q_epochs)) + max(0, int(align_flow_epochs))))
+    return min(1.0, gan_epoch_idx / float(ramp_epochs))
