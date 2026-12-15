@@ -99,6 +99,34 @@ class PitchAugmentationTests(unittest.TestCase):
             self.assertLess(shifted[-2], 220.0)
             self.assertGreater(shifted[2], 220.0)
 
+    def test_auto_backend_uses_stftpitchshift_and_preserves_pitch_direction(self):
+        sample_rate = 22050
+        time = np.arange(sample_rate, dtype=np.float32) / sample_rate
+        audio = 0.5 * np.sin(2 * np.pi * 220 * time) + 0.15 * np.sin(2 * np.pi * 440 * time)
+        with self.subTest("temporary WAV dataset for stftpitchshift"):
+            root = TEST_TEMP_ROOT / "augmentation_stft"
+            input_dir, output_dir = root / "input", root / "output"
+            input_dir.mkdir(parents=True, exist_ok=True)
+            output_dir.mkdir(parents=True, exist_ok=True)
+            for stale_file in output_dir.glob("tone_ps*.wav"):
+                stale_file.unlink()
+            sf.write(input_dir / "tone.wav", audio, sample_rate)
+            stats = augment.augment_pitch_dataset(
+                input_dir, output_dir, semitones=(-2, 2), backend="auto",
+                copy_originals=False, max_peak=0.98,
+            )
+            self.assertEqual(stats["backend"], "stftpitchshift")
+            self.assertEqual(stats["generated"], 2)
+            outputs = sorted(output_dir.glob("tone_ps*.wav"))
+            self.assertEqual(len(outputs), 2)
+            shifted = {}
+            for path in outputs:
+                samples, sr = sf.read(path)
+                self.assertLessEqual(float(np.max(np.abs(samples))), 0.98)
+                shifted[-2 if "-2" in path.name else 2] = self._dominant_frequency(samples, sr)
+            self.assertLess(shifted[-2], 220.0)
+            self.assertGreater(shifted[2], 220.0)
+
     def test_extreme_shifts_are_rejected_by_default(self):
         with self.subTest("temporary empty dataset"):
             input_dir = TEST_TEMP_ROOT / "extreme" / "input"

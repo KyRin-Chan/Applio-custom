@@ -12,6 +12,10 @@ import soundfile as sf
 
 
 def _load_backend(name):
+    if name == "stftpitchshift":
+        from stftpitchshift import StftPitchShift
+
+        return StftPitchShift
     if name == "parselmouth":
         import parselmouth
 
@@ -29,6 +33,19 @@ def _load_backend(name):
 
 def _shift_channel(audio, sample_rate, semitones, backend):
     factor = 2.0 ** (float(semitones) / 12.0)
+    if backend == "stftpitchshift":
+        StftPitchShift = _load_backend(backend)
+        signal = np.asarray(audio, dtype=np.float32)
+        framesize = 1024 if int(sample_rate) <= 24000 else 2048
+        hopsize = framesize // 8
+        pitcher = StftPitchShift(framesize, hopsize, int(sample_rate))
+        shifted = pitcher.shiftpitch(
+            signal,
+            factors=factor,
+            quefrency=0.001,
+            normalization=True,
+        )
+        return np.asarray(shifted, dtype=np.float32)
     if backend == "parselmouth":
         pm = _load_backend(backend)
         sound = pm.Sound(np.asarray(audio, dtype=np.float64), sampling_frequency=sample_rate)
@@ -87,8 +104,8 @@ def augment_pitch_dataset(
     output_dir = Path(output_dir).expanduser().resolve()
     if not input_dir.is_dir():
         raise ValueError(f"Input directory does not exist: {input_dir}")
-    if backend not in {"auto", "parselmouth", "pyworld", "librosa"}:
-        raise ValueError("backend must be auto, parselmouth, pyworld, or librosa")
+    if backend not in {"auto", "stftpitchshift", "parselmouth", "pyworld", "librosa"}:
+        raise ValueError("backend must be auto, stftpitchshift, parselmouth, pyworld, or librosa")
     if not 0.0 < float(max_peak) <= 1.0:
         raise ValueError("max_peak must be in (0, 1]")
     shifts = tuple(float(shift) for shift in semitones)
@@ -106,13 +123,13 @@ def augment_pitch_dataset(
     stats = {"files_found": len(wav_files), "originals_copied": 0, "generated": 0, "skipped": 0, "backend": backend}
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    candidates = [backend] if backend != "auto" else ["parselmouth", "pyworld", "librosa"]
+    candidates = [backend] if backend != "auto" else ["stftpitchshift", "parselmouth", "pyworld", "librosa"]
     available = {}
     if backend == "auto":
         for name in candidates:
             available[name] = importlib.util.find_spec(name) is not None
-        if not available["parselmouth"] and not available["pyworld"]:
-            print("Pitch backend notice: parselmouth and pyworld are unavailable; falling back to librosa.effects.pitch_shift (formants may not be preserved).")
+        if not any(available[name] for name in ("stftpitchshift", "parselmouth", "pyworld")):
+            print("Pitch backend notice: stftpitchshift, parselmouth, and pyworld are unavailable; falling back to librosa.effects.pitch_shift (formants may not be preserved).")
         candidates = [name for name in candidates if available[name]]
 
     for source in wav_files:
@@ -192,7 +209,7 @@ def main(argv=None):
     parser.add_argument("--input-dir", required=True)
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--semitones", type=_parse_shifts, default=(-2.0, 2.0))
-    parser.add_argument("--backend", choices=["auto", "parselmouth", "pyworld", "librosa"], default="auto")
+    parser.add_argument("--backend", choices=["auto", "stftpitchshift", "parselmouth", "pyworld", "librosa"], default="auto")
     parser.add_argument("--copy-originals", dest="copy_originals", action="store_true", default=True)
     parser.add_argument("--no-copy-originals", dest="copy_originals", action="store_false")
     parser.add_argument("--target-sr", type=int)

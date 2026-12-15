@@ -24,7 +24,7 @@ def pitch_augment_tab():
 
     with step_card(2, "Augmentation Options", i18n, description="Set pitch shifts, processing backend, and output audio options."):
         semitones = gr.Textbox(label=i18n("Pitch shifts in semitones"), value="-2, 2", info=i18n("Enter comma-separated semitone shifts, for example: -2, 2."))
-        backend = gr.Dropdown(label=i18n("Pitch-shift backend"), choices=["auto", "parselmouth", "pyworld", "librosa"], value="auto")
+        backend = gr.Dropdown(label=i18n("Pitch-shift backend"), choices=["auto", "stftpitchshift", "parselmouth", "pyworld", "librosa"], value="auto")
         with gr.Row():
             copy_originals = gr.Checkbox(label=i18n("Copy original files"), value=True)
             target_sr = gr.Number(label=i18n("Target sample rate (0 = keep original)"), value=0, precision=0, minimum=0)
