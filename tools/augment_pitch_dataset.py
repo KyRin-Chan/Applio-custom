@@ -36,7 +36,7 @@ def _shift_channel(audio, sample_rate, semitones, backend):
         pitch_tier = pm.praat.call(manipulation, "Extract pitch tier")
         pm.praat.call(pitch_tier, "Multiply frequencies", sound.xmin, sound.xmax, factor)
         pm.praat.call([manipulation, pitch_tier], "Replace pitch tier")
-        shifted = pm.praat.call(manipulation, "Get resynthesis")
+        shifted = pm.praat.call(manipulation, "Get resynthesis (overlap-add)")
         return np.asarray(shifted.values[0], dtype=np.float32)
     if backend == "pyworld":
         world = _load_backend(backend)
